@@ -13,8 +13,13 @@ except ImportError:
     )
 
 
+from .character_zip import CharacterZip, load_character_zip, read_zip_image
 from .vgs_common import (
+    FID_BASE,
     VIDEO_EXTENSIONS,
+    fid_frame,
+    fid_video,
+    make_fid,
     compute_even_indices,
     resolve_video_path,
     upscale_to_min_megapixels,
@@ -273,6 +278,108 @@ def apply_crop_bgr(frame_bgr, crop_ltrb):
 
 
 
+def uses_multi_video(selected_indices: str) -> bool:
+    """True for the multi-video JSON selection: {"v": {...}, "s": [[fid…]…], "p": […]}."""
+    return (selected_indices or "").strip().startswith("{")
+
+
+def parse_multi_selection(selected_indices: str) -> dict:
+    """
+    {"v": {"1": {"p": path, "f": filename, "n": label, "t": total}, "2": {"z": {...}, "vn": 1, ...}},
+     "s": [[fid, …], …]}  →  {"videos": {1: entry, …}, "sets": [[fid…]×3]}
+    Frame ids are video_number * FID_BASE + frame (see vgs_common).
+    """
+    import json
+
+    try:
+        obj = json.loads(selected_indices)
+    except ValueError as e:
+        raise ValueError(f"selected_indices is not valid JSON: {e}")
+    videos = {}
+    for k, v in (obj.get("v") or {}).items():
+        try:
+            videos[int(k)] = v if isinstance(v, dict) else {}
+        except (TypeError, ValueError):
+            continue
+    sets = [[] for _ in range(3)]
+    for i, lst in enumerate((obj.get("s") or [])[:3]):
+        for f in lst or []:
+            try:
+                f = int(f)
+            except (TypeError, ValueError):
+                continue
+            if f >= FID_BASE and f not in sets[i]:
+                sets[i].append(f)
+    return {"videos": videos, "sets": sets}
+
+
+class _VideoSource:
+    """An opened video file: read(frame) → (BGR frame, actual index)."""
+
+    def __init__(self, path: str):
+        self.path = path
+        self.cap = open_capture(path)
+        if not self.cap.isOpened():
+            raise RuntimeError(f"Could not open video: {path}")
+        total = int(self.cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        if total <= 0:
+            # Some codecs report 0; fall back to counting (slow but rare)
+            total = 0
+            while True:
+                ret, _ = self.cap.read()
+                if not ret:
+                    break
+                total += 1
+            self.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+        self.total = total
+        self.fps = float(self.cap.get(cv2.CAP_PROP_FPS) or 0) or 24.0
+
+    def read(self, frame: int):
+        return read_frame_safe(self.cap, frame, self.total, path=self.path)
+
+    def close(self):
+        try:
+            self.cap.release()
+        except Exception:
+            pass
+
+
+class _ZipSource:
+    """A Character ZIP: read_fid(zip_fid) → (BGR image, zip_fid)."""
+
+    def __init__(self, path: str):
+        self.path = path
+        self.data = load_character_zip(path)
+        self.total = (max((fid_frame(f) for f in self.data["frames"]), default=-1) + 1)
+
+    def read_fid(self, zip_fid: int):
+        member = self.data["frames"].get(zip_fid)
+        if member is None:
+            raise RuntimeError(
+                f"Character ZIP has no frame {fid_frame(zip_fid)} of video {fid_video(zip_fid)}: {self.path}"
+            )
+        img = read_zip_image(self.path, member)
+        if img is None:
+            raise RuntimeError(f"Could not decode {member} in {self.path}")
+        return img, fid_frame(zip_fid)  # (image, frame number) — same shape as a video read
+
+    def close(self):
+        pass
+
+
+def _resolve_entry_path(ref: dict, override: str) -> str:
+    """Locate a video/zip from a selection entry: stored absolute path, else file name."""
+    p = str((ref or {}).get("p") or "").strip()
+    if p and os.path.isfile(p):
+        return p
+    f = str((ref or {}).get("f") or "").strip()
+    if not f:
+        raise FileNotFoundError(f"Video not found: {p or '(no path)'}")
+    ov = (override or "").strip()
+    path, _ = resolve_video_path(f, ov if os.path.isdir(ov) else "")
+    return path
+
+
 class VideoGridSampler:
     """
     Load a video and show an interactive square grid of evenly-spaced frames
@@ -315,6 +422,16 @@ class VideoGridSampler:
                         "search subdirectories recursively for videos.",
                     },
                 ),
+                "set_names": (
+                    "STRING",
+                    {
+                        "default": "",
+                        "multiline": False,
+                        "tooltip": "Cosmetic: comma-separated names for the sets, shown in "
+                        "the UI instead of 'Set 1', 'Set 2', … (blank or missing names "
+                        "fall back to those). Also saved inside Character ZIPs.",
+                    },
+                ),
                 "grid_size": (
                     "INT",
                     {
@@ -343,21 +460,22 @@ class VideoGridSampler:
                     {
                         "default": "none",
                         "multiline": False,
-                        "tooltip": "Frame sets, pipe-separated per set. 'frames:12,40|12,40' "
-                        "= video FRAME NUMBERS (independent of grid_size). A legacy "
-                        "value without the prefix, e.g. '0,2|1', means grid-cell indices. "
-                        "Managed by the UI (Grid / Playback Mode + drag).",
+                        "tooltip": "Managed by the UI. JSON: the numbered videos, the INCLUDED "
+                        "frames of each set and the whole frame pool. Frames from several "
+                        "videos are identified by video_number*10000000 + frame. Older "
+                        "formats still load: 'frames:12,40|12,40' (frame numbers of the "
+                        "`video` widget) and '0,2|1' (grid-cell indices).",
                     },
                 ),
                 "crop_mode": (
-                    ["zoom", "full"],
+                    ["full", "zoom"],
                     {
-                        "default": "zoom",
+                        "default": "full",
                         "tooltip": "Crop Mode editor (UI only; output is unaffected). "
-                        "'zoom': the editor shows the cropped result enlarged as you "
-                        "drag, to judge whether it is usable as a reference. "
                         "'full': the editor shows the whole frame with the crop box "
-                        "drawn over it.",
+                        "drawn over it. "
+                        "'zoom': the editor shows the cropped result enlarged as you "
+                        "drag, to judge whether it is usable as a reference.",
                     },
                 ),
                 "crops": (
@@ -365,10 +483,10 @@ class VideoGridSampler:
                     {
                         "default": "",
                         "multiline": False,
-                        "tooltip": "Per-set crops: 'set:frame:L,T,R,B;...' normalized insets "
-                        "0-0.98, each dimension keeps at least 2% (frame number with the "
-                        "'frames:' format, else grid cell). "
-                        "Managed by Crop Mode UI.",
+                        "tooltip": "Per-set crops: 'set:frameid:L,T,R,B;...' normalized insets "
+                        "0-0.98, each dimension keeps at least 2% (frame id = "
+                        "video_number*10000000 + frame; a plain frame number or grid cell "
+                        "with the older formats). Managed by Crop Mode UI.",
                     },
                 ),
                 "minimum_megapixels": (
@@ -395,18 +513,20 @@ class VideoGridSampler:
                         "multiline": False,
                         "tooltip": "Optional path on the machine running ComfyUI. "
                         "May be a full video file path, or a directory (then the "
-                        "'video' dropdown name is joined to it). Edit-by-typing only: the "
-                        "UI buttons (Random, Choose, history, Random Mode) never "
-                        "change this field.",
+                        "'video' dropdown name is joined to it). Changed only by typing "
+                        "here or by the 'Set path…' folder chooser; Random, Choose, "
+                        "history and Random Mode never change it.",
                     },
                 ),
             },
         }
 
-    RETURN_TYPES = ("IMAGE", "IMAGE", "IMAGE", "STRING", "INT")
-    RETURN_NAMES = ("frames1", "frames2", "frames3", "frame_indices", "total_frames")
+    RETURN_TYPES = ("IMAGE", "IMAGE", "IMAGE", "STRING", "INT", "CHARACTER_ZIP")
+    RETURN_NAMES = (
+        "frames1", "frames2", "frames3", "frame_indices", "total_frames", "character_zip",
+    )
     # Each framesN is a list of images (possibly different sizes after crop).
-    OUTPUT_IS_LIST = (True, True, True, False, False)
+    OUTPUT_IS_LIST = (True, True, True, False, False, False)
     FUNCTION = "sample"
     CATEGORY = "video/grid"
     OUTPUT_NODE = False
@@ -416,129 +536,462 @@ class VideoGridSampler:
         video: str,
         num_sets: int = 1,
         recursive_search: str = "no",
+        set_names: str = "",
         grid_size: int = 2,
         grid_threshold: float = 5.0,
         selected_indices: str = "none",
-        crop_mode: str = "zoom",  # UI-only editor preference; unused here
+        crop_mode: str = "full",  # UI-only editor preference; unused here
         crops: str = "",
         minimum_megapixels: float = 0.0,
         video_path_override: str = "",
     ):
-        # Resolve path (shared with the UI preview, see vgs_common.resolve_video_path):
-        # override file → that file; override dir → dir/video; falls back to
-        # ComfyUI/input/video when the name is not under the override.
-        video_path, used_input = resolve_video_path(video, video_path_override)
-        if used_input:
-            print(
-                f"[VideoGridSampler] '{video}' not found under video_path_override; "
-                "using ComfyUI/input"
-            )
-
-        cap = open_capture(video_path)
-        if not cap.isOpened():
-            raise RuntimeError(f"Could not open video: {video_path}")
-
-        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-        if total_frames <= 0:
-            # Some codecs report 0; fall back to counting (slow but rare)
-            total_frames = 0
-            while True:
-                ret, _ = cap.read()
-                if not ret:
-                    break
-                total_frames += 1
-            cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-
-        grid_size = max(1, min(12, int(grid_size or 2)))
-        num_samples = grid_size * grid_size
-        # Expand sample count when gap between frames would exceed grid_threshold seconds
-        fps = float(cap.get(cv2.CAP_PROP_FPS) or 0) or 24.0
-        duration_s = total_frames / fps if total_frames > 0 else 0.0
-        thr = float(grid_threshold or 0.0)
-        if thr > 0.0 and duration_s > 0.0:
-            needed = int(__import__("math").ceil(duration_s / thr))
-            if needed > num_samples:
-                # Round up to a multiple of grid_size for full rows
-                num_samples = int(__import__("math").ceil(needed / grid_size) * grid_size)
-        all_indices = compute_even_indices(total_frames, num_samples)
-
-        # Parse frame sets: "0,2|1|3,4" → [[0,2],[1],[3,4]]
-        # Also accepts legacy "0,2,3" as a single set, and "all".
         num_sets = max(1, min(3, int(num_sets or 1)))
-        frame_mode = uses_frame_numbers(selected_indices)
-        if frame_mode:
-            sets_keep = parse_frame_sets(selected_indices, total_frames)
-        else:
-            sets_keep = parse_selected_sets(selected_indices, len(all_indices), num_sets)
-        # Only the active sets are output
-        for _i in range(num_sets, 3):
-            sets_keep[_i] = []
-        crop_map = parse_crops(crops)
+        multi = uses_multi_video(selected_indices)
 
-        if not any(sets_keep):
-            raise ValueError(
-                "No frames selected. Click frames in Grid Mode or add them in "
-                "Playback Mode (or set selected_indices to 'all')."
-            )
+        sources = []  # everything to close at the end
+        readers = {}  # video number → callable(frame) → (BGR, actual index)
+        vid_names = {}  # video number → display name
+        vid_totals = {}  # video number → total frames
+        first_total = 0
+        crop_map = {}
+        sets_keep = [[] for _ in range(3)]  # frame ids
+        all_indices = []  # legacy sampling candidates (for the log line)
 
-        upscaled = 0
-        empty_list = []  # no images for unused sets
-        out_tensors = []
-        index_parts = []
+        shared_src = {}  # path → source (a file used by several videos is opened once)
 
-        for s_idx in range(3):
-            keep = sets_keep[s_idx] if s_idx < len(sets_keep) else []
-            if not keep:
-                out_tensors.append(empty_list)
-                index_parts.append("")
-                continue
-            frames_bgr = []
-            actual = []
-            for cell_i in keep:
-                # frame_mode: cell_i IS the frame number; legacy: grid-cell index
-                target = cell_i if frame_mode else all_indices[cell_i]
-                frame, used_idx = read_frame_safe(
-                    cap, target, total_frames, path=video_path
+        def open_source(path: str):
+            if path not in shared_src:
+                src = _ZipSource(path) if path.lower().endswith(".zip") else _VideoSource(path)
+                shared_src[path] = src
+                sources.append(src)
+            return shared_src[path]
+
+        def add_reader(vid: int, path: str, zip_vn: int | None = None, name: str = ""):
+            src = open_source(path)
+            if isinstance(src, _ZipSource):
+                vn = zip_vn if zip_vn is not None else vid
+                readers[vid] = lambda frame, _s=src, _vn=vn: _s.read_fid(make_fid(_vn, frame))
+            else:
+                readers[vid] = src.read
+            vid_names[vid] = name or os.path.basename(path)
+            vid_totals[vid] = src.total
+            return src
+
+        try:
+            if multi:
+                # ---- several videos: everything is described by the selection itself ----
+                spec = parse_multi_selection(selected_indices)
+                sets_keep = spec["sets"]
+                crop_map = parse_crops(crops)
+                needed = sorted({fid_video(f) for st in sets_keep for f in st})
+                for vid in needed:
+                    entry = spec["videos"].get(vid)
+                    if entry is None:
+                        raise ValueError(f"selected_indices refers to unknown video number {vid}")
+                    label = str(entry.get("n") or "")
+                    if "z" in entry:
+                        path = _resolve_entry_path(entry["z"], video_path_override)
+                        add_reader(vid, path, zip_vn=int(entry.get("vn") or 1), name=label)
+                    else:
+                        path = _resolve_entry_path(entry, video_path_override)
+                        add_reader(vid, path, name=label)
+                first_total = vid_totals.get(needed[0], 0) if needed else 0
+            else:
+                # ---- one source: the `video` widget (video file or Character ZIP) ----
+                video_path, used_input = resolve_video_path(video, video_path_override)
+                if used_input:
+                    print(
+                        f"[VideoGridSampler] '{video}' not found under video_path_override; "
+                        "using ComfyUI/input"
+                    )
+                src = open_source(video_path)
+                if isinstance(src, _ZipSource):
+                    zdata = src.data
+                    for vn, nm in zdata["videos"].items():
+                        add_reader(vn, video_path, zip_vn=vn, name=nm)
+                    first_total = src.total
+                    all_indices = sorted(fid_frame(f) for f in zdata["frames"])
+                    if uses_frame_numbers(selected_indices):
+                        # legacy "frames:" values are frame numbers of video 1
+                        for i, st in enumerate(parse_frame_sets(selected_indices, 10**9)):
+                            sets_keep[i] = [make_fid(1, f) for f in st]
+                        crop_map = {
+                            (k[0], make_fid(1, k[1])): v for k, v in parse_crops(crops).items()
+                        }
+                    else:
+                        # No UI selection stored: use the sets exactly as saved in the ZIP
+                        for zs in zdata["sets"]:
+                            if 1 <= zs["index"] <= 3:
+                                sets_keep[zs["index"] - 1] = list(zs["frames"])
+                        crop_map = dict(zdata["crops"])
+                else:
+                    add_reader(1, video_path)
+                    total_frames = src.total
+                    first_total = total_frames
+                    grid_size = max(1, min(12, int(grid_size or 2)))
+                    num_samples = grid_size * grid_size
+                    # Expand sample count when gap between frames would exceed grid_threshold seconds
+                    duration_s = total_frames / src.fps if total_frames > 0 else 0.0
+                    thr = float(grid_threshold or 0.0)
+                    if thr > 0.0 and duration_s > 0.0:
+                        needed_n = int(__import__("math").ceil(duration_s / thr))
+                        if needed_n > num_samples:
+                            # Round up to a multiple of grid_size for full rows
+                            num_samples = int(__import__("math").ceil(needed_n / grid_size) * grid_size)
+                    all_indices = compute_even_indices(total_frames, num_samples)
+                    if uses_frame_numbers(selected_indices):
+                        for i, st in enumerate(parse_frame_sets(selected_indices, total_frames)):
+                            sets_keep[i] = [make_fid(1, f) for f in st]
+                        crop_map = {
+                            (k[0], make_fid(1, k[1])): v for k, v in parse_crops(crops).items()
+                        }
+                    else:
+                        # legacy: grid-cell indices → frames of video 1
+                        cells = parse_selected_sets(selected_indices, len(all_indices), num_sets)
+                        for i, st in enumerate(cells):
+                            sets_keep[i] = [make_fid(1, all_indices[c]) for c in st]
+                        crop_map = {
+                            (k[0], make_fid(1, all_indices[k[1]])): v
+                            for k, v in parse_crops(crops).items()
+                            if 0 <= k[1] < len(all_indices)
+                        }
+
+            # Only the active sets are output
+            for _i in range(num_sets, 3):
+                sets_keep[_i] = []
+            if not any(sets_keep):
+                raise ValueError(
+                    "No frames included in any set. Click frames in Grid or Playback Mode to "
+                    "add them (they start excluded) and drag them into the included side of a set."
                 )
-                crop = crop_map.get((s_idx, cell_i))
-                if crop is not None:
-                    frame = apply_crop_bgr(frame, crop)
-                if minimum_megapixels and minimum_megapixels > 0:
-                    frame, up_n = upscale_to_min_megapixels(frame, minimum_megapixels)
-                    if up_n > 1:
-                        upscaled += 1
-                frames_bgr.append(frame)
-                actual.append(used_idx)
-            out_tensors.append(frames_to_image_list(frames_bgr))
-            index_parts.append(",".join(str(i) for i in actual))
 
-        cap.release()
+            # Each original frame is read once and shared by every set / the ZIP output
+            originals = {}
 
-        if upscaled:
-            print(
-                f"[VideoGridSampler] upscaled {upscaled} image(s) to >= "
-                f"{minimum_megapixels} MP (integer factors)"
+            def get_original(fid):
+                if fid not in originals:
+                    vid = fid_video(fid)
+                    if vid not in readers:
+                        raise ValueError(f"No source for video number {vid}")
+                    originals[fid] = readers[vid](fid_frame(fid))
+                return originals[fid]
+
+            upscaled = 0
+            out_tensors = []
+            index_parts = []
+            zip_sets = [[] for _ in range(3)]  # included frame ids per set (for the ZIP)
+            zip_crops = {}
+            vids_used = sorted({fid_video(f) for st in sets_keep for f in st})
+
+            for s_idx in range(3):
+                keep = sets_keep[s_idx]
+                if not keep:
+                    # A set with no images outputs [None] — a list holding one real None —
+                    # NOT []. ComfyUI crashes on an empty list feeding most nodes
+                    # ("list index out of range"), whereas a None is understood by switch
+                    # nodes (e.g. rgthree's Any Switch picks the first non-None input) and
+                    # by this pack's Fallback Switch.
+                    out_tensors.append([None])
+                    index_parts.append("")
+                    continue
+                frames_bgr = []
+                actual = []
+                for fid in keep:
+                    orig, used_idx = get_original(fid)
+                    frame = orig
+                    crop = crop_map.get((s_idx, fid))
+                    if crop is not None:
+                        frame = apply_crop_bgr(frame, crop)
+                        zip_crops[(s_idx, fid)] = crop
+                    if minimum_megapixels and minimum_megapixels > 0:
+                        frame, up_n = upscale_to_min_megapixels(frame, minimum_megapixels)
+                        if up_n > 1:
+                            upscaled += 1
+                    frames_bgr.append(frame)
+                    # Several videos → "video:frame"; a single video keeps plain frame numbers
+                    shown = used_idx if used_idx is not None else fid_frame(fid)
+                    actual.append(f"{fid_video(fid)}:{shown}" if len(vids_used) > 1 else str(shown))
+                    zip_sets[s_idx].append(fid)
+                out_tensors.append(frames_to_image_list(frames_bgr))
+                index_parts.append(",".join(actual))
+
+            # Crops kept for frames that are in the pool but excluded from a set
+            for (cs, cf), cv in crop_map.items():
+                if cs < 3 and (cs, cf) not in zip_crops and any(cf in z for z in zip_sets):
+                    zip_crops[(cs, cf)] = cv
+
+            names = [n.strip() for n in str(set_names or "").split(",")]
+            names = (names + ["", "", ""])[:3]
+            if not any(names):
+                # a loaded Character ZIP carries its own names
+                for src in sources:
+                    if isinstance(src, _ZipSource):
+                        for zs in src.data["sets"]:
+                            if 1 <= zs["index"] <= 3 and not names[zs["index"] - 1]:
+                                names[zs["index"] - 1] = zs["name"]
+                        break
+            character_zip = CharacterZip(
+                videos={v: vid_names.get(v, "") for v in vids_used},
+                sets=zip_sets,
+                crops=zip_crops,
+                frames={f: originals[f][0] for z in zip_sets for f in z if f in originals},
+                set_names=names,
             )
-        indices_str = "|".join(index_parts)
-        print(
-            f"[VideoGridSampler] {os.path.basename(video_path)} | "
-            f"{total_frames} frames → candidates {all_indices} → "
-            f"sets {indices_str}"
+
+            if upscaled:
+                print(
+                    f"[VideoGridSampler] upscaled {upscaled} image(s) to >= "
+                    f"{minimum_megapixels} MP (integer factors)"
+                )
+            indices_str = "|".join(index_parts)
+            print(
+                f"[VideoGridSampler] {len(vids_used)} video(s): "
+                f"{', '.join(vid_names.get(v, str(v)) for v in vids_used)} → sets {indices_str}"
+            )
+            return (
+                out_tensors[0],
+                out_tensors[1],
+                out_tensors[2],
+                indices_str,
+                first_total,
+                character_zip,
+            )
+        finally:
+            for src in sources:
+                src.close()
+
+
+class _AnyType(str):
+    """The "*" wildcard type (the __ne__ trick lets it connect to anything on every ComfyUI version)."""
+
+    def __ne__(self, other):
+        return False
+
+
+ANY_TYPE = _AnyType("*")
+_SWITCH_INPUTS = 4
+
+
+def _is_image_batch(v) -> bool:
+    shape = getattr(v, "shape", None)
+    return shape is not None and len(shape) == 4
+
+
+def _switch_elements(items: list) -> list:
+    """Flatten image batches so 'element N' means the Nth IMAGE (a [B,H,W,C] batch counts as B)."""
+    out = []
+    for v in items:
+        if v is None:
+            continue
+        if _is_image_batch(v) and v.shape[0] > 1:
+            out.extend(v[i : i + 1] for i in range(v.shape[0]))
+        else:
+            out.append(v)
+    return out
+
+
+class FallbackSwitch:
+    """
+    Passes through the first input that has something. An input is skipped (never an error) when
+    it is not connected, is None, is an empty list, or — with 'pick element' on — has no element
+    at that index. Works with any type, image batches, and lists of images of different sizes.
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        optional = {}
+        for n in range(1, _SWITCH_INPUTS + 1):
+            k = f"{n:02d}"
+            optional[f"any_{k}"] = (
+                ANY_TYPE,
+                {"tooltip": "Tried in order (01 first). Skipped if missing, None or empty."},
+            )
+            optional[f"pick_element_{k}"] = (
+                "BOOLEAN",
+                {
+                    "default": False,
+                    "label_on": "pick one element",
+                    "label_off": "whole input",
+                    "tooltip": "off: pass the whole input through (batch or list unchanged). "
+                    "on: pass only the element chosen by element_NN; if it doesn't exist the "
+                    "input is skipped.",
+                },
+            )
+            optional[f"element_{k}"] = (
+                "INT",
+                {
+                    "default": 0,
+                    "min": -4096,
+                    "max": 4096,
+                    "tooltip": "0 = first, 1 = second …; negative counts from the end (-1 = "
+                    "last). For images, each picture of a batch counts as one element.",
+                },
+            )
+        return {"required": {}, "optional": optional}
+
+    # Lists in, list out: preserves image batches AND lists of different-sized images.
+    INPUT_IS_LIST = True
+    RETURN_TYPES = (ANY_TYPE,)
+    RETURN_NAMES = ("output",)
+    OUTPUT_IS_LIST = (True,)
+    FUNCTION = "switch"
+    CATEGORY = "video/grid"
+
+    def switch(self, **inputs):
+        def first(name, default):
+            v = inputs.get(name)
+            return v[0] if isinstance(v, list) and v else (default if v is None else v)
+
+        skipped = []
+        for n in range(1, _SWITCH_INPUTS + 1):
+            k = f"{n:02d}"
+            raw = inputs.get(f"any_{k}")
+            if raw is None:
+                skipped.append(f"{k}: not connected / None")
+                continue
+            items = list(raw) if isinstance(raw, (list, tuple)) else [raw]
+            if not any(v is not None for v in items):
+                skipped.append(f"{k}: empty / None")
+                continue
+            if bool(first(f"pick_element_{k}", False)):
+                elements = _switch_elements(items)
+                idx = int(first(f"element_{k}", 0))
+                if -len(elements) <= idx < len(elements):
+                    return ([elements[idx]],)
+                skipped.append(f"{k}: no element {idx} (has {len(elements)})")
+                continue
+            return ([v for v in items if v is not None],)
+        raise ValueError(
+            "Fallback Switch: none of the inputs had anything to pass through. "
+            + "; ".join(skipped)
         )
 
-        return (
-            out_tensors[0],
-            out_tensors[1],
-            out_tensors[2],
-            indices_str,
-            total_frames,
-        )
+
+class SaveCharacterZip:
+    """Writes a Character ZIP (from Video Grid Sampler) to ComfyUI/output. Never overwrites."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "character_zip": ("CHARACTER_ZIP",),
+                "filename": (
+                    "STRING",
+                    {
+                        "default": "character",
+                        "multiline": False,
+                        "tooltip": "File name (.zip is added). Saved in ComfyUI/output. "
+                        "An existing file is NEVER overwritten.",
+                    },
+                ),
+                "rename_if_exists": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "label_on": "rename if exists (_00001, _00002…)",
+                        "label_off": "error if exists (stops the run)",
+                        "tooltip": "If the file already exists: on = save as name_00001.zip, "
+                        "name_00002.zip, … (like ComfyUI's own saves); off = stop the run "
+                        "with an error. Existing files are never overwritten either way.",
+                    },
+                ),
+            }
+        }
+
+    RETURN_TYPES = ()
+    FUNCTION = "save"
+    OUTPUT_NODE = True
+    CATEGORY = "video/grid"
+
+    @staticmethod
+    def _next_free(out_root: str, name: str):
+        """Yield name_00001.zip, name_00002.zip, … continuing after the highest existing counter."""
+        import re
+
+        folder = os.path.dirname(os.path.join(out_root, name + ".zip"))
+        stem = os.path.basename(name)
+        pat = re.compile("^" + re.escape(stem) + r"_(\d+)\.zip$")
+        top = 0
+        if os.path.isdir(folder):
+            for f in os.listdir(folder):
+                m = pat.match(f)
+                if m:
+                    top = max(top, int(m.group(1)))
+        n = top + 1
+        while True:
+            yield os.path.join(folder, f"{stem}_{n:05d}.zip")
+            n += 1
+
+    def save(self, character_zip, filename, rename_if_exists=True):
+        if not isinstance(character_zip, CharacterZip):
+            raise TypeError("Save Character ZIP File needs the character_zip output of Video Grid Sampler.")
+        name = str(filename or "").strip().replace("\\", "/")
+        if name.lower().endswith(".zip"):
+            name = name[:-4]
+        name = name.strip().strip("/")
+        if not name or any(part in ("", ".", "..") for part in name.split("/")):
+            raise ValueError(f"Save Character ZIP File: invalid file name {filename!r}")
+
+        out_root = os.path.realpath(folder_paths.get_output_directory())
+        wanted = os.path.realpath(os.path.join(out_root, name + ".zip"))
+        if os.path.commonpath([out_root, wanted]) != out_root:
+            raise ValueError("Save Character ZIP File: the file must stay inside the output folder.")
+
+        banner = "!" * 72
+
+        def exists_error(path):
+            msg = (
+                f"\n{banner}\n"
+                "SAVE CHARACTER ZIP FILE: FILE ALREADY EXISTS — NOTHING WAS SAVED\n"
+                f"  {path}\n"
+                "Existing files are never overwritten. Choose a different file name, "
+                "or turn on 'rename if exists'.\n"
+                f"{banner}"
+            )
+            print(msg)
+            return FileExistsError(msg)
+
+        os.makedirs(os.path.dirname(wanted), exist_ok=True)
+        candidates = [wanted]
+        if rename_if_exists:
+            candidates = [wanted] + [
+                p for p, _ in zip(self._next_free(out_root, name), range(1000))
+            ]
+        final = None
+        for cand in candidates:
+            cand = os.path.realpath(cand)
+            try:
+                # "xb" = exclusive create: fails (instead of overwriting) if the file exists
+                with open(cand, "xb") as fh:
+                    try:
+                        character_zip.write(fh)
+                    except Exception:
+                        fh.close()
+                        try:
+                            os.remove(cand)  # never leave a half-written archive behind
+                        except OSError:
+                            pass
+                        raise
+                final = cand
+                break
+            except FileExistsError:
+                if not rename_if_exists:
+                    raise exists_error(cand)
+                continue
+        if final is None:
+            raise exists_error(wanted)
+        print(f"[VideoGridSampler] saved Character ZIP: {final}")
+        return {"ui": {"text": [f"Saved: {final}"]}}
 
 
 NODE_CLASS_MAPPINGS = {
     "VideoGridSampler": VideoGridSampler,
+    "SaveCharacterZip": SaveCharacterZip,
+    "VideoGridFallbackSwitch": FallbackSwitch,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
     "VideoGridSampler": "Video Grid Sampler 🎞️",
+    "SaveCharacterZip": "Save Character ZIP File 📦",
+    "VideoGridFallbackSwitch": "Fallback Switch 🔀 (first non-empty)",
 }

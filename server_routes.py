@@ -10,7 +10,12 @@ Server-side helpers for VideoGridSampler.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import mimetypes
+import shutil
+import subprocess
+import threading
+import time
 import os
 from aiohttp import web
 
@@ -18,7 +23,8 @@ from server import PromptServer
 
 import folder_paths
 
-from .vgs_common import RANDOM_EXTENSIONS, VIDEO_EXTENSIONS
+from .character_zip import load_character_zip, read_zip_image
+from .vgs_common import RANDOM_EXTENSIONS, VIDEO_EXTENSIONS, ZIP_EXTENSION, fid_frame
 
 
 def _input_file(filename: str) -> str | None:
@@ -132,6 +138,219 @@ def _is_mostly_black(frame_bgr, threshold: float = 0.02) -> bool:
     return float(np.mean(gray)) / 255.0 < threshold
 
 
+def _ffmpeg_exe() -> str | None:
+    exe = shutil.which("ffmpeg")
+    if exe:
+        return exe
+    try:  # many ComfyUI installs already carry imageio-ffmpeg
+        import imageio_ffmpeg
+
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return None
+
+
+# --------------------------------------------------------------------------- #
+# Playback transcoding
+#
+# Browsers cannot decode many codecs/containers (DivX/Xvid "DX50", FLV, WMV, AVI,
+# MPEG-1/2, VOB, …). Playback Mode asks for ?transcode=1 for those: the video is
+# converted ONCE to a browser-friendly H.264/AAC MP4 (max 720p, fast preset) and
+# cached, then served with normal Range support. Frame sampling, grid and crops
+# never use the transcoded copy — they always read the original.
+# --------------------------------------------------------------------------- #
+_transcode_lock = threading.Lock()
+_TRANSCODE_CACHE_LIMIT = 4 * 1024**3
+
+
+def _playback_cache_dir() -> str:
+    d = os.path.join(folder_paths.get_temp_directory(), "videogridsampler_playback")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _prune_playback_cache(keep: str):
+    try:
+        d = _playback_cache_dir()
+        files = [
+            (os.path.getmtime(os.path.join(d, f)), os.path.join(d, f))
+            for f in os.listdir(d)
+            if not f.endswith(".part")
+        ]
+        total = sum(os.path.getsize(f) for _, f in files)
+        for _, f in sorted(files):
+            if total <= _TRANSCODE_CACHE_LIMIT:
+                break
+            if f != keep:
+                total -= os.path.getsize(f)
+                os.remove(f)
+    except Exception:
+        pass
+
+
+def _transcode_for_playback(path: str) -> str:
+    """Return the path of a browser-playable copy of `path` (creating it if needed)."""
+    st = os.stat(path)
+    key = hashlib.sha1(f"{path}|{st.st_mtime_ns}|{st.st_size}".encode()).hexdigest()[:20]
+    cache = _playback_cache_dir()
+    for ext in (".mp4", ".webm"):
+        hit = os.path.join(cache, key + ext)
+        if os.path.isfile(hit) and os.path.getsize(hit) > 0:
+            os.utime(hit, None)
+            return hit
+
+    ffmpeg = _ffmpeg_exe()
+    if not ffmpeg:
+        raise RuntimeError("ffmpeg not found (install ffmpeg, or pip install imageio-ffmpeg)")
+
+    scale = "scale=w='min(1280,trunc(iw/2)*2)':h=-2"
+    attempts = [
+        (".mp4", ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "27",
+                  "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k", "-ac", "2",
+                  "-movflags", "+faststart"]),
+        (".webm", ["-c:v", "libvpx", "-deadline", "realtime", "-cpu-used", "8",
+                   "-b:v", "2M", "-pix_fmt", "yuv420p", "-c:a", "libvorbis"]),
+    ]
+    last_err = ""
+    with _transcode_lock:  # one conversion at a time (disk + CPU friendly)
+        for ext in (".mp4", ".webm"):  # another request may have finished it meanwhile
+            hit = os.path.join(cache, key + ext)
+            if os.path.isfile(hit) and os.path.getsize(hit) > 0:
+                return hit
+        for ext, codec_args in attempts:
+            final = os.path.join(cache, key + ext)
+            part = final + ".part"
+            cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-i", path,
+                   "-map", "0:v:0", "-map", "0:a:0?", "-sn", "-vf", scale,
+                   *codec_args, "-f", "mp4" if ext == ".mp4" else "webm", part]
+            try:
+                proc = subprocess.run(cmd, capture_output=True, timeout=3 * 3600)
+            except Exception as e:  # noqa: BLE001
+                last_err = str(e)
+                continue
+            if proc.returncode == 0 and os.path.isfile(part) and os.path.getsize(part) > 0:
+                os.replace(part, final)
+                _prune_playback_cache(final)
+                return final
+            last_err = (proc.stderr or b"").decode("utf-8", "replace")[-300:]
+            try:
+                os.remove(part)
+            except OSError:
+                pass
+    raise RuntimeError(f"ffmpeg could not convert this video: {last_err.strip()}")
+
+
+# --------------------------------------------------------------------------- #
+# Character ZIP sources
+# --------------------------------------------------------------------------- #
+def _zip_info(path: str) -> dict:
+    """
+    Frames are identified by frame ids (video_number * FID_BASE + frame, see vgs_common),
+    so ZIPs holding frames from several videos work: `videos` maps number → name.
+    """
+    try:
+        z = load_character_zip(path)
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "error": f"cannot read Character ZIP: {e}"}
+    frames = sorted(z["frames"])
+    if not frames:
+        return {"ok": False, "error": "Character ZIP contains no frames"}
+    width = height = 0
+    try:
+        img = read_zip_image(path, z["frames"][frames[0]])
+        height, width = img.shape[:2]
+    except Exception:
+        pass
+    return {
+        "ok": True,
+        "zip": True,
+        "total_frames": max(fid_frame(f) for f in frames) + 1,
+        "fps": 24.0,
+        "width": width,
+        "height": height,
+        "path": path,
+        "videos": {str(k): v for k, v in sorted(z["videos"].items())},
+        "frames": frames,
+        "sets": [
+            {"index": s["index"], "name": s["name"], "frames": s["frames"]} for s in z["sets"]
+        ],
+        "crops": [
+            {"set": k[0] + 1, "frame": k[1], "crop": list(v)} for k, v in z["crops"].items()
+        ],
+    }
+
+
+# --------------------------------------------------------------------------- #
+# Folder browser (folders only) for "Set path…"
+# --------------------------------------------------------------------------- #
+ROOTS_TOKEN = "::roots"
+
+
+def _drives() -> list[str]:
+    if os.name != "nt":
+        return []
+    import string
+
+    return [f"{c}:\\" for c in string.ascii_uppercase if os.path.exists(f"{c}:\\")]
+
+
+def _browse_dir(raw: str) -> dict:
+    quick = [{"name": "ComfyUI input", "path": folder_paths.get_input_directory()}]
+    home = os.path.expanduser("~")
+    if home and os.path.isdir(home):
+        quick.append({"name": "Home", "path": home})
+    if os.name == "nt":
+        quick.append({"name": "Drives", "path": ROOTS_TOKEN})
+    else:
+        quick.append({"name": "/", "path": "/"})
+        for mnt in ("/media", "/mnt", "/Volumes"):
+            if os.path.isdir(mnt):
+                quick.append({"name": mnt, "path": mnt})
+
+    raw = (raw or "").strip()
+    if raw == ROOTS_TOKEN and os.name == "nt":
+        return {"ok": True, "dir": ROOTS_TOKEN, "parent": None,
+                "dirs": [{"name": d, "path": d} for d in _drives()], "quick": quick}
+
+    path = os.path.abspath(os.path.expanduser(raw)) if raw else folder_paths.get_input_directory()
+    if os.path.isfile(path):
+        path = os.path.dirname(path)
+    while not os.path.isdir(path):  # nearest existing parent of a typo / vanished folder
+        up = os.path.dirname(path)
+        if up == path:
+            break
+        path = up
+
+    parent = os.path.dirname(path)
+    if parent == path:
+        parent = ROOTS_TOKEN if os.name == "nt" else None
+
+    dirs, error = [], ""
+    try:
+        with os.scandir(path) as it:
+            for entry in it:
+                try:
+                    if entry.name.startswith("."):
+                        continue
+                    if entry.is_dir(follow_symlinks=True):
+                        dirs.append(entry.name)
+                except OSError:
+                    continue
+    except PermissionError:
+        error = "permission denied"
+    except OSError as e:
+        error = str(e)
+    dirs.sort(key=lambda n: n.lower())
+    return {
+        "ok": True,
+        "dir": path,
+        "parent": parent,
+        "dirs": [{"name": n, "path": os.path.join(path, n)} for n in dirs],
+        "quick": quick,
+        "error": error,
+    }
+
+
 def _read_frame_ffmpeg(path: str, target_idx: int, fps: float = 24.0):
     """Extract one frame with the ffmpeg CLI (often handles HEVC when OpenCV does not)."""
     import subprocess
@@ -141,7 +360,7 @@ def _read_frame_ffmpeg(path: str, target_idx: int, fps: float = 24.0):
     t = max(0.0, target_idx / max(fps, 0.001))
     # Output a single PNG frame to stdout
     cmd = [
-        "ffmpeg", "-hide_banner", "-loglevel", "error",
+        _ffmpeg_exe() or "ffmpeg", "-hide_banner", "-loglevel", "error",
         "-ss", f"{t:.3f}",
         "-i", path,
         "-frames:v", "1",
@@ -290,6 +509,17 @@ async def list_videos(request):
     )
 
 
+@PromptServer.instance.routes.get("/videogridsampler/browse")
+async def browse_dirs(request):
+    """
+    Folders only (never files) for the "Set path…" chooser.
+    Query: ?dir=<path>  (blank → ComfyUI/input; a file path → its folder)
+    """
+    raw = request.rel_url.query.get("dir") or ""
+    loop = asyncio.get_running_loop()
+    return web.json_response(await loop.run_in_executor(None, _browse_dir, raw))
+
+
 @PromptServer.instance.routes.get("/videogridsampler/view")
 async def view_video(request):
     path = _resolve_path(request)
@@ -299,6 +529,14 @@ async def view_video(request):
         return web.Response(status=404, text="file not found")
     if not path.lower().endswith(VIDEO_EXTENSIONS):
         return web.Response(status=403, text="not a video extension")
+
+    if (request.rel_url.query.get("transcode") or "").strip() in ("1", "true", "yes"):
+        loop = asyncio.get_running_loop()
+        try:
+            path = await loop.run_in_executor(None, _transcode_for_playback, path)
+        except Exception as e:  # noqa: BLE001
+            print(f"[VideoGridSampler] playback transcode failed: {e}")
+            return web.Response(status=500, text=f"transcode failed: {e}")
 
     ctype = mimetypes.guess_type(path)[0] or "application/octet-stream"
     return web.FileResponse(
@@ -324,7 +562,10 @@ async def video_info(request):
         )
 
     loop = asyncio.get_running_loop()
-    info = await loop.run_in_executor(None, _video_info, path)
+    if path.lower().endswith(ZIP_EXTENSION):
+        info = await loop.run_in_executor(None, _zip_info, path)
+    else:
+        info = await loop.run_in_executor(None, _video_info, path)
     if fallback:
         info["fallback"] = True  # served from ComfyUI/input, not video_path_override
     return web.json_response(info)
@@ -350,7 +591,17 @@ async def video_frame(request):
         return web.Response(status=400, text="bad index")
 
     loop = asyncio.get_running_loop()
-    frame, actual = await loop.run_in_executor(None, _read_frame, path, index)
+    if path.lower().endswith(ZIP_EXTENSION):
+        def _zip_frame():
+            member = load_character_zip(path)["frames"].get(index)
+            return (read_zip_image(path, member), index) if member else (None, index)
+
+        try:
+            frame, actual = await loop.run_in_executor(None, _zip_frame)
+        except Exception as e:  # noqa: BLE001
+            return web.Response(status=500, text=f"cannot read Character ZIP: {e}")
+    else:
+        frame, actual = await loop.run_in_executor(None, _read_frame, path, index)
 
     if frame is None:
         return web.Response(status=500, text="could not read frame")
@@ -391,5 +642,5 @@ async def video_frame(request):
 def register():
     print(
         "[VideoGridSampler] server routes registered "
-        "(/videogridsampler/list, /view, /info, /frame)"
+        "(/videogridsampler/list, /browse, /view, /info, /frame)"
     )

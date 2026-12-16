@@ -10,11 +10,42 @@ import os
 
 import folder_paths
 
-VIDEO_EXTENSIONS = (".mp4", ".webm", ".mkv", ".avi", ".mov", ".m4v", ".gif")
+VIDEO_EXTENSIONS = (
+    ".mp4", ".mov", ".mkv", ".webm", ".avi", ".wmv", ".m4v",
+    ".mpg", ".mpeg", ".mpe", ".mpt", ".m2v", ".flv", ".f4v",
+    ".3gp", ".3g2", ".m2ts", ".mts", ".vob", ".ogv", ".ogg",
+    ".asf", ".divx", ".rm", ".rmvb", ".mxf", ".dv", ".qt",
+    ".gif",
+)
+# Character ZIPs (see character_zip.py) can be loaded as the node's source, but
+# are never listed for Random Mode or played in Playback Mode.
+ZIP_EXTENSION = ".zip"
 # Random / Random Mode never *pick* these (the node can still load them via
 # Choose video… or drag-and-drop).
 RANDOM_EXCLUDED_EXTENSIONS = (".gif",)
 RANDOM_EXTENSIONS = tuple(e for e in VIDEO_EXTENSIONS if e not in RANDOM_EXCLUDED_EXTENSIONS)
+
+
+# --------------------------------------------------------------------------- #
+# Frame ids
+#
+# With several videos in play, a frame is identified by ONE integer:
+#     frame_id = video_number * FID_BASE + frame_number
+# (video numbers start at 1; the same arithmetic is used in the JS UI).
+# --------------------------------------------------------------------------- #
+FID_BASE = 10_000_000
+
+
+def make_fid(video_number: int, frame: int) -> int:
+    return int(video_number) * FID_BASE + int(frame)
+
+
+def fid_video(fid: int) -> int:
+    return int(fid) // FID_BASE
+
+
+def fid_frame(fid: int) -> int:
+    return int(fid) % FID_BASE
 
 
 # --------------------------------------------------------------------------- #
