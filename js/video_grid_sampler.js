@@ -10,17 +10,31 @@ import { api } from "../../scripts/api.js";
  */
 
 const NODE_CLASS = "VideoGridSampler";
+// Everything the node can load as its source (Choose video…, drag-and-drop, typed name).
+// Character ZIPs load too, but are never listed for Random Mode or played in Playback Mode.
+const VIDEO_EXTS = [
+    "mp4", "mov", "mkv", "webm", "avi", "wmv", "m4v", "mpg", "mpeg", "mpe", "mpt", "m2v",
+    "flv", "f4v", "3gp", "3g2", "m2ts", "mts", "vob", "ogv", "ogg", "asf", "divx", "rm",
+    "rmvb", "mxf", "dv", "qt", "gif",
+];
+const LOADABLE_EXTS = [...VIDEO_EXTS, "zip"];
 const VIDEO_ACCEPT =
-    "video/mp4,video/webm,video/quicktime,video/x-matroska,video/x-msvideo,image/gif,.mp4,.webm,.mov,.mkv,.avi,.m4v,.gif";
+    "video/*,image/gif,application/zip," + LOADABLE_EXTS.map((e) => "." + e).join(",");
+// Containers/codecs browsers generally cannot play: Playback Mode asks the server for a
+// converted copy straight away (anything else is tried directly, then converted on error).
+const NEEDS_TRANSCODE_EXTS = new Set([
+    "flv", "wmv", "asf", "avi", "mpg", "mpeg", "mpe", "mpt", "m2v", "vob", "m2ts", "mts",
+    "rm", "rmvb", "divx", "mxf", "dv",
+]);
 const SET_COLORS = ["#4af", "#f4a", "#4f4"];
 const THUMB_SIZE = 56;
-const VIDEO_FILE_RE = /\.(mp4|webm|mov|mkv|avi|m4v|gif)$/i;
+const VIDEO_FILE_RE = new RegExp(`\\.(${LOADABLE_EXTS.join("|")})$`, "i");
 
 /**
- * video_path_override is USER-EDIT ONLY.
- * Nothing in this extension may assign to that widget's value — it can only
- * change when the person types/pastes into it in the browser. Code here only
- * ever *reads* it via getOverride().
+ * video_path_override changes ONLY when the person types/pastes into it, or picks a
+ * folder with the "Set path…" chooser (setOverrideFromChooser). Nothing else in this
+ * extension may assign to that widget's value (Random, Choose, history, uploads and
+ * Random Mode never do); everything else only *reads* it via getOverride().
  */
 function getOverride(node) {
     return (getWidget(node, "video_path_override")?.value || "").trim();
@@ -71,6 +85,117 @@ function getNumSets(node) {
     return Math.max(1, Math.min(3, n || 1));
 }
 
+
+// ---------------------------------------------------------------------------
+// Multi-video frames
+//
+// Frames can come from several videos, so a frame is identified by ONE integer:
+//     fid = videoNumber * FID_BASE + frameNumber        (video numbers start at 1)
+// (same arithmetic as vgs_common.py). Pool, sets, crops and the image store are all
+// keyed by fid. A video gets its number the first time one of its frames is added
+// to the set trays; ui.videos holds those numbered videos (the "Videos" tray).
+// ---------------------------------------------------------------------------
+const FID_BASE = 10000000;
+const makeFid = (videoNum, frame) => videoNum * FID_BASE + frame;
+const fidVideo = (fid) => Math.floor(fid / FID_BASE);
+const fidFrame = (fid) => fid % FID_BASE;
+
+function baseName(p) {
+    return String(p || "").replace(/\\/g, "/").split("/").pop();
+}
+
+function videoKeyOfQuery(q) {
+    return "q:" + ((q && (q.path || q.filename)) || "");
+}
+
+function findVideoIdByKey(ui, key) {
+    for (const [id, v] of ui.videos) if (!v.zip && v.key === key) return id;
+    return null;
+}
+
+function findZipVideoId(ui, zipKey, vn) {
+    for (const [id, v] of ui.videos) if (v.zip && v.zip.key === zipKey && v.zip.vn === vn) return id;
+    return null;
+}
+
+function randomGridImage(ui) {
+    const imgs = Object.values(ui.gridImgs || {});
+    return imgs.length ? imgs[Math.floor(Math.random() * imgs.length)] : null;
+}
+
+/** Give the video that is currently loaded its number (first frame added from it). */
+function registerCurrentVideo(node) {
+    const ui = node._vgsPreview;
+    const q = resolveCurrentVideoQuery(node) || {};
+    const vname = String(getWidget(node, "video")?.value || "");
+    const id = ui.nextVideoNum++;
+    ui.videos.set(id, {
+        id,
+        key: ui._loadedVideoKey || videoKeyOfQuery(q),
+        ref: { ...q },
+        vname,
+        name: baseName(vname || q.path || q.filename),
+        total: ui.totalFrames || 0,
+        fps: ui.fps || 24,
+        zip: null,
+        cover: randomGridImage(ui), // the "random frame" shown if no frame of it is in a set
+    });
+    return id;
+}
+
+/** Same for one of the videos stored inside the Character ZIP that is currently loaded. */
+function registerZipVideo(node, vn) {
+    const ui = node._vgsPreview;
+    const q = resolveCurrentVideoQuery(node) || {};
+    const names = ui._zipInfo?.videos || {};
+    const id = ui.nextVideoNum++;
+    ui.videos.set(id, {
+        id,
+        key: `z:${ui._loadedVideoKey}#${vn}`,
+        ref: null,
+        vname: String(getWidget(node, "video")?.value || ""),
+        name: baseName(names[vn]) || `video ${vn}`,
+        total: ui._zipInfo?.total_frames || 0,
+        fps: 24,
+        zip: { ref: { ...q }, key: ui._loadedVideoKey, vn },
+        cover: randomGridImage(ui),
+    });
+    return id;
+}
+
+/** fid of grid cell i. create=true gives its video a number if it has none yet. */
+function cellFid(node, i, create = false) {
+    const ui = node._vgsPreview;
+    const f = ui.frameIndices[i];
+    if (f == null) return null;
+    if (ui._zipMode) {
+        const vn = fidVideo(f);
+        let id = findZipVideoId(ui, ui._loadedVideoKey, vn);
+        if (id == null) {
+            if (!create) return null;
+            id = registerZipVideo(node, vn);
+        }
+        return makeFid(id, fidFrame(f));
+    }
+    let id = findVideoIdByKey(ui, ui._loadedVideoKey);
+    if (id == null) {
+        if (!create) return null;
+        id = registerCurrentVideo(node);
+    }
+    return makeFid(id, f);
+}
+
+/** fid of `frame` in the currently loaded (non-ZIP) video, or null. */
+function fidForCurrentFrame(node, frame, create = false) {
+    const ui = node._vgsPreview;
+    if (!ui || ui._zipMode || frame == null) return null;
+    let id = findVideoIdByKey(ui, ui._loadedVideoKey);
+    if (id == null) {
+        if (!create) return null;
+        id = registerCurrentVideo(node);
+    }
+    return makeFid(id, frame);
+}
 
 const VIDEO_HISTORY_MAX = 20;
 
@@ -204,6 +329,154 @@ function upscaleFactorJS(w, h, minMp) {
     return Math.max(2, Math.ceil(Math.sqrt(target / px)));
 }
 
+/** The ONLY place besides typing that writes video_path_override: the user picked a folder. */
+function setOverrideFromChooser(node, dir) {
+    const w = getWidget(node, "video_path_override");
+    if (!w) return;
+    w.value = dir;
+    if (w.inputEl) w.inputEl.value = dir;
+    w.callback?.(dir); // → preview refresh + Random Mode pool context
+    node.setDirtyCanvas(true, true);
+}
+
+/**
+ * Folder-only chooser (no files are ever listed). Starts from `startDir` when set
+ * (a file path starts in its folder); otherwise ComfyUI/input. The server does the
+ * listing (/videogridsampler/browse), so it sees the machine ComfyUI runs on.
+ */
+function openFolderChooser({ startDir, onChoose }) {
+    const ROOTS = "::roots";
+    const mk = (tag, style = {}, text = "") => {
+        const e = document.createElement(tag);
+        Object.assign(e.style, style);
+        if (text) e.textContent = text;
+        return e;
+    };
+    const overlay = mk("div", {
+        position: "fixed", inset: "0", background: "rgba(0,0,0,0.55)", zIndex: "100000",
+        display: "flex", alignItems: "center", justifyContent: "center",
+    });
+    const panel = mk("div", {
+        width: "min(560px, 92vw)", maxHeight: "78vh", display: "flex", flexDirection: "column",
+        gap: "8px", padding: "12px", background: "#202020", color: "#ddd",
+        border: "1px solid #555", borderRadius: "8px", fontSize: "13px",
+        fontFamily: "sans-serif", boxShadow: "0 8px 30px rgba(0,0,0,0.6)",
+    });
+    overlay.appendChild(panel);
+    panel.appendChild(mk("div", { fontWeight: "bold" }, "Choose a folder → video_path_override"));
+
+    const pathRow = mk("div", { display: "flex", gap: "6px" });
+    const pathInput = mk("input", {
+        flex: "1", minWidth: "0", padding: "4px 6px", background: "#151515", color: "#ddd",
+        border: "1px solid #555", borderRadius: "4px", fontSize: "12px",
+    });
+    pathInput.type = "text";
+    const goBtn = mk("button", {}, "Go");
+    styleBtn(goBtn);
+    pathRow.append(pathInput, goBtn);
+    panel.appendChild(pathRow);
+
+    const quickRow = mk("div", { display: "flex", gap: "6px", flexWrap: "wrap" });
+    panel.appendChild(quickRow);
+
+    const list = mk("div", {
+        flex: "1", minHeight: "180px", overflowY: "auto", background: "#151515",
+        border: "1px solid #444", borderRadius: "4px",
+    });
+    panel.appendChild(list);
+    const msg = mk("div", { fontSize: "11px", color: "#9ab", minHeight: "14px" });
+    panel.appendChild(msg);
+
+    const footer = mk("div", { display: "flex", gap: "8px", justifyContent: "flex-end" });
+    const cancelBtn = mk("button", {}, "Cancel");
+    const chooseBtn = mk("button", {}, "Select this folder");
+    styleBtn(cancelBtn);
+    styleBtn(chooseBtn, true);
+    footer.append(cancelBtn, chooseBtn);
+    panel.appendChild(footer);
+
+    let current = null;
+    const close = () => {
+        document.removeEventListener("keydown", onKey, true);
+        overlay.remove();
+    };
+    const onKey = (e) => {
+        if (e.key === "Escape") {
+            e.stopPropagation();
+            close();
+        }
+    };
+    document.addEventListener("keydown", onKey, true);
+
+    const row = (icon, label, path) => {
+        const r = mk("div", {
+            padding: "4px 8px", cursor: "pointer", whiteSpace: "nowrap", overflow: "hidden",
+            textOverflow: "ellipsis",
+        }, `${icon}  ${label}`);
+        r.title = path;
+        r.addEventListener("mouseenter", () => (r.style.background = "#2c3a44"));
+        r.addEventListener("mouseleave", () => (r.style.background = ""));
+        r.addEventListener("click", () => navigate(path));
+        return r;
+    };
+
+    async function navigate(dir) {
+        msg.textContent = "Loading…";
+        try {
+            const resp = await api.fetchApi(
+                `/videogridsampler/browse?dir=${encodeURIComponent(dir || "")}`
+            );
+            current = await resp.json();
+        } catch (err) {
+            msg.textContent = "Could not read that folder";
+            return;
+        }
+        pathInput.value = current.dir === ROOTS ? "" : current.dir;
+        chooseBtn.disabled = current.dir === ROOTS;
+        chooseBtn.style.opacity = chooseBtn.disabled ? "0.4" : "1";
+        quickRow.innerHTML = "";
+        for (const q of current.quick || []) {
+            const b = mk("button", {}, q.name);
+            styleBtn(b);
+            b.title = q.path;
+            b.addEventListener("click", () => navigate(q.path));
+            quickRow.appendChild(b);
+        }
+        list.innerHTML = "";
+        if (current.parent) {
+            list.appendChild(
+                row("⬆", current.parent === ROOTS ? "(drives)" : "..  (up one level)", current.parent)
+            );
+        }
+        for (const d of current.dirs || []) list.appendChild(row("📁", d.name, d.path));
+        if (!(current.dirs || []).length && !current.parent) {
+            list.appendChild(mk("div", { padding: "8px", color: "#888" }, "No folders here"));
+        } else if (!(current.dirs || []).length) {
+            list.appendChild(mk("div", { padding: "8px", color: "#888" }, "No subfolders"));
+        }
+        msg.textContent = current.error ? `(${current.error})` : "";
+    }
+
+    goBtn.addEventListener("click", () => navigate(pathInput.value));
+    pathInput.addEventListener("keydown", (e) => {
+        e.stopPropagation();
+        if (e.key === "Enter") navigate(pathInput.value);
+    });
+    cancelBtn.addEventListener("click", close);
+    chooseBtn.addEventListener("click", () => {
+        if (!current || current.dir === ROOTS) return;
+        const dir = current.dir;
+        close();
+        onChoose(dir);
+    });
+    overlay.addEventListener("mousedown", (e) => {
+        if (e.target === overlay) close();
+    });
+    document.body.appendChild(overlay);
+    navigate(startDir || "");
+    pathInput.focus();
+}
+
 async function uploadVideoFile(file) {
     const body = new FormData();
     body.append("image", file);
@@ -217,7 +490,10 @@ async function uploadVideoFile(file) {
 function styleBtn(btn, active = false) {
     Object.assign(btn.style, {
         fontSize: "11px",
-        padding: "3px 10px",
+        lineHeight: "12px",
+        height: "16px", // was ≈21px
+        padding: "1px 10px",
+        boxSizing: "border-box",
         cursor: "pointer",
         borderRadius: "4px",
         border: active ? "1px solid #4af" : "1px solid #555",
@@ -259,12 +535,20 @@ function getCrop(ui, setIdx, cellIndex) {
 // A crop may remove nearly all of a side, as long as MIN_KEEP of the frame
 // remains in each dimension (so you can zoom right in on e.g. a head at the edge).
 const MIN_KEEP = 0.02;
-const CROP_MODES = ["zoom", "full"];
+const CROP_MODES = ["full", "zoom"];
 
-/** "zoom": editor shows the cropped result, zooming as you crop (default).
- *  "full": editor shows the whole frame with the crop box overlaid. */
+/** "full" (default): editor shows the whole frame with the crop box overlaid.
+ *  "zoom": editor shows the cropped result, zooming as you crop. */
+/** Cosmetic set names from the set_names widget (comma-delimited); blanks → "Set N". */
+function getSetName(node, setIdx) {
+    const names = String(getWidget(node, "set_names")?.value || "")
+        .split(",")
+        .map((x) => x.trim());
+    return names[setIdx] || `Set ${setIdx + 1}`;
+}
+
 function getCropMode(node) {
-    return getWidget(node, "crop_mode")?.value === "full" ? "full" : "zoom";
+    return getWidget(node, "crop_mode")?.value === "zoom" ? "zoom" : "full";
 }
 
 function cropHelpText(node) {
@@ -385,19 +669,23 @@ function drawCroppedToCanvas(ui, setIdx, frame, canvas, destW, destH) {
     return true;
 }
 
-async function fetchFrameImage(node, frame, { full = false, maxSide = 256 } = {}) {
-    const query = resolveCurrentVideoQuery(node);
-    if (!query || frame == null) return null;
-    const params = new URLSearchParams({ ...query, index: String(frame) });
+/** Load an image of frame `fid` (any numbered video, or a frame stored in a Character ZIP). */
+async function fetchFrameImage(node, fid, { full = false, maxSide = 256 } = {}) {
+    const ui = node._vgsPreview;
+    const v = ui?.videos.get(fidVideo(fid));
+    if (!v) return null;
+    return fetchVideoFrameImage(v, fidFrame(fid), { full, maxSide });
+}
+
+async function fetchVideoFrameImage(v, frame, { full = false, maxSide = 256 } = {}) {
+    // ZIP-backed videos address their frames as (zip video number, frame) inside the ZIP
+    const query = v.zip ? v.zip.ref : v.ref;
+    const index = v.zip ? makeFid(v.zip.vn, frame) : frame;
+    if (!query || !(query.path || query.filename)) return null;
+    const params = new URLSearchParams({ ...query, index: String(index) });
     if (full) params.set("full", "1");
     else params.set("max_side", String(maxSide));
-    const url = api.apiURL(`/videogridsampler/frame?${params.toString()}`);
-    return await new Promise((resolve, reject) => {
-        const im = new Image();
-        im.onload = () => resolve(im);
-        im.onerror = () => reject(new Error("frame load failed"));
-        im.src = url;
-    });
+    return await loadImageUrl(api.apiURL(`/videogridsampler/frame?${params.toString()}`));
 }
 
 function ensurePreviewUI(node) {
@@ -409,8 +697,8 @@ function ensurePreviewUI(node) {
         width: "100%",
         display: "flex",
         flexDirection: "column",
-        gap: "4px",
-        padding: "4px 0",
+        gap: "2px", // halved
+        padding: "2px 0",
         boxSizing: "border-box",
     });
 
@@ -441,7 +729,7 @@ function ensurePreviewUI(node) {
     const pathBtn = document.createElement("button");
     pathBtn.textContent = "📂 Set path…";
     pathBtn.title =
-        "Pick a local video (no upload). Directory → video_path_override when path is available.";
+        "Choose a folder (folders only) → video_path_override. Starts from its current value.";
     styleBtn(pathBtn);
     toolbar.appendChild(pathBtn);
 
@@ -456,6 +744,11 @@ function ensurePreviewUI(node) {
     uploadBtn.title = "Upload into ComfyUI/input";
     styleBtn(uploadBtn);
     toolbar.appendChild(uploadBtn);
+    const resetBtn = document.createElement("button");
+    resetBtn.textContent = "↺ Reset frames";
+    resetBtn.title = "Remove every frame from every set (empty sets) and clear the Videos tray";
+    styleBtn(resetBtn);
+    toolbar.appendChild(resetBtn);
     container.appendChild(toolbar);
 
     const stats = document.createElement("div");
@@ -464,7 +757,7 @@ function ensurePreviewUI(node) {
         fontSize: "11px",
         color: "#9ab",
         textAlign: "center",
-        minHeight: "14px",
+        minHeight: "12px",
     });
     container.appendChild(stats);
 
@@ -474,17 +767,33 @@ function ensurePreviewUI(node) {
         fontSize: "11px",
         color: "#aaa",
         textAlign: "center",
-        minHeight: "14px",
+        minHeight: "12px",
     });
     status.textContent = "Select or drop a video…";
     container.appendChild(status);
+
+    // Videos tray (above the sets): one image per video that has frames in the sets
+    const videoTray = document.createElement("div");
+    videoTray.className = "vgs-video-tray";
+    Object.assign(videoTray.style, {
+        display: "flex",
+        alignItems: "flex-start",
+        gap: "4px",
+        width: "100%",
+        padding: "2px 4px",
+        borderRadius: "4px",
+        border: "1px solid #44444488",
+        background: "#151515",
+        boxSizing: "border-box",
+    });
+    container.appendChild(videoTray);
 
     const setsTray = document.createElement("div");
     setsTray.className = "vgs-sets-tray";
     Object.assign(setsTray.style, {
         display: "flex",
         flexDirection: "column",
-        gap: "4px",
+        gap: "2px",
         width: "100%",
         boxSizing: "border-box",
     });
@@ -496,7 +805,7 @@ function ensurePreviewUI(node) {
         display: "flex",
         gap: "6px",
         justifyContent: "center",
-        padding: "2px 0",
+        padding: "1px 0",
     });
     const gridModeBtn = document.createElement("button");
     gridModeBtn.textContent = "Grid Mode";
@@ -585,10 +894,10 @@ function ensurePreviewUI(node) {
         width: "100%",
         background: "#121212",
         borderRadius: "4px",
-        padding: "6px",
+        padding: "3px",
         boxSizing: "border-box",
         flexDirection: "column",
-        gap: "6px",
+        gap: "3px",
         alignItems: "center",
     });
     const cropMeta = document.createElement("div");
@@ -604,7 +913,7 @@ function ensurePreviewUI(node) {
     const cropStage = document.createElement("div");
     Object.assign(cropStage.style, {
         position: "relative",
-        width: "100%",
+        width: "75%", // ≈25% smaller; the panel centres it
         aspectRatio: "1",
         background: "#000",
         borderRadius: "4px",
@@ -662,10 +971,10 @@ function ensurePreviewUI(node) {
         width: "100%",
         background: "#121212",
         borderRadius: "4px",
-        padding: "6px",
+        padding: "3px",
         boxSizing: "border-box",
         flexDirection: "column",
-        gap: "6px",
+        gap: "3px",
         alignItems: "center",
     });
     const playStage = document.createElement("div");
@@ -726,7 +1035,7 @@ function ensurePreviewUI(node) {
     muteBtn.textContent = "🔊";
     muteBtn.title = "Mute / unmute";
     styleBtn(muteBtn);
-    Object.assign(muteBtn.style, { padding: "2px 6px", fontSize: "13px" });
+    Object.assign(muteBtn.style, { padding: "1px 6px", fontSize: "11px", height: "16px", lineHeight: "12px" });
     volBox.appendChild(muteBtn);
     playStage.appendChild(volBox);
 
@@ -740,8 +1049,10 @@ function ensurePreviewUI(node) {
         right: "6px",
         zIndex: "6",
         fontSize: "11px",
-        lineHeight: "normal",
-        padding: "3px 9px",
+        lineHeight: "12px",
+        height: "16px",
+        boxSizing: "border-box",
+        padding: "1px 9px",
         cursor: "pointer",
         borderRadius: "4px",
         color: "#fff",
@@ -819,12 +1130,6 @@ function ensurePreviewUI(node) {
     fileInput.style.display = "none";
     document.body.appendChild(fileInput);
 
-    const pathInput = document.createElement("input");
-    pathInput.type = "file";
-    pathInput.accept = VIDEO_ACCEPT;
-    pathInput.style.display = "none";
-    document.body.appendChild(pathInput);
-
     const widget = node.addDOMWidget("vgs_preview", "VGS_PREVIEW", container, {
         serialize: false,
         hideOnZoom: false,
@@ -838,13 +1143,15 @@ function ensurePreviewUI(node) {
         const gs = getWidget(node, "grid_size")?.value || 2;
         const ns = getWidget(node, "num_sets")?.value || 1;
         const cell = Math.max(64, Math.floor((width - 20) / gs));
-        return [width, cell * gs + 110 + ns * 80];
+        return [width, cell * gs + 140 + ns * 70];
     };
 
     const ui = {
         container,
         stats,
         status,
+        videoTray,
+        resetBtn,
         setsTray,
         gridModeBtn,
         cropModeBtn,
@@ -873,7 +1180,6 @@ function ensurePreviewUI(node) {
         videoEl,
         widget,
         fileInput,
-        pathInput,
         histPrevBtn,
         histNextBtn,
         cells: [],
@@ -885,6 +1191,7 @@ function ensurePreviewUI(node) {
         viewMode: "grid",
         cropTarget: null,
         rnd: {
+            bad: new Set(), // files that yielded no frames (excluded from random picks)
             pool: null, // prefetch queue for the current search context
             shown: null, // { picks } — the list displayed in Random Mode (persists)
             listCache: null,
@@ -893,12 +1200,20 @@ function ensurePreviewUI(node) {
             renderQueued: false,
         },
         _removed: false,
+        _zipMode: false, // current source is a Character ZIP
+        _restorePending: false,
+        _savedSelection: null, // widget values captured when the workflow configured this node
+        _transcodeSet: new Set(), // playback URLs that need a converted copy
         _playScrubbing: false,
         frameIndices: [],
         loadGen: 0,
         _blobUrl: null,
         _previewMode: null,
-        frameStore: {}, // frame number → { src, full }
+        frameStore: {}, // frame id (video number + frame) → { src, full }
+        gridImgs: {}, // frame number → image, for the grid that is loaded now
+        videos: new Map(), // numbered videos ("Videos" tray): id → { key, ref, zip, name, cover… }
+        nextVideoNum: 1,
+        _zipInfo: null,
         fps: 24,
         totalFrames: 0,
         _loadedVideoKey: null,
@@ -975,12 +1290,10 @@ function ensurePreviewUI(node) {
         e.preventDefault();
         e.stopPropagation();
         app.canvas.node_widget = null;
-        pathInput.value = "";
-        pathInput.click();
-    });
-    pathInput.addEventListener("change", async () => {
-        const file = pathInput.files?.[0];
-        if (file) await applySetPathBrowserFallback(node, file);
+        openFolderChooser({
+            startDir: getOverride(node),
+            onChoose: (dir) => setOverrideFromChooser(node, dir),
+        });
     });
 
     randomBtn.addEventListener("click", (e) => {
@@ -997,6 +1310,12 @@ function ensurePreviewUI(node) {
         fileInput.value = "";
         fileInput.click();
     });
+    resetBtn.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        app.canvas.node_widget = null;
+        resetAllFrames(node);
+    });
     fileInput.addEventListener("change", async () => {
         const file = fileInput.files?.[0];
         if (file) await handleUploadedFile(node, file);
@@ -1008,7 +1327,6 @@ function ensurePreviewUI(node) {
         if (ui.rnd.pool) ui.rnd.pool.dead = true;
         revokeBlobUrl(this);
         fileInput.remove();
-        pathInput.remove();
         origOnRemoved?.apply(this, arguments);
     };
 
@@ -1066,6 +1384,7 @@ function setViewMode(node, mode) {
             "Click a cell to open that video  •  list is kept until re-rolled (🎲 or Random Mode again)  •  search filters, blank = all";
         showRandomMode(node);
     }
+    renderSetsTray(node);
     node.setDirtyCanvas(true, true);
 }
 
@@ -1095,30 +1414,29 @@ function resolveCurrentVideoQuery(node) {
     return null;
 }
 
-async function ensureFullResSource(node, frame) {
+async function ensureFullResSource(node, fid) {
     const ui = node._vgsPreview;
     if (!ui) return null;
-    const rec = ui.frameStore[frame];
+    const rec = ui.frameStore[fid];
     if (rec?.full && rec.full.complete && rec.full.naturalWidth) return rec.full;
-    const keyAtStart = ui._loadedVideoKey;
     try {
-        const img = await fetchFrameImage(node, frame, { full: true });
-        if (!img) return frameSourceImg(ui, frame);
-        if (ui._loadedVideoKey !== keyAtStart) return null; // video changed meanwhile
-        storeFrameImage(ui, frame, { full: img });
+        const img = await fetchFrameImage(node, fid, { full: true });
+        if (!img) return frameSourceImg(ui, fid);
+        if (!ui.videos.has(fidVideo(fid))) return null; // removed meanwhile
+        storeFrameImage(ui, fid, { full: img });
         return img;
     } catch (err) {
         console.warn("[VideoGridSampler] full-res fetch failed", err);
-        return frameSourceImg(ui, frame);
+        return frameSourceImg(ui, fid);
     }
 }
 
 async function openCropFor(node, setIdx, cellIndex) {
-    // cellIndex is the video FRAME NUMBER (name kept for brevity)
+    // cellIndex is the frame id (video number + frame number; name kept for brevity)
     const ui = ensurePreviewUI(node);
     ui.cropTarget = { setIdx, cellIndex };
-    setViewMode(node, "crop");
-    ui.cropMeta.textContent = `Set ${setIdx + 1}  ·  frame ${cellIndex}  ·  loading full-res…`;
+    setViewMode(node, "crop"); // also re-renders the trays (selected outline)
+    ui.cropMeta.textContent = `${getSetName(node, setIdx)}  ·  video ${fidVideo(cellIndex)}  ·  frame ${fidFrame(cellIndex)}  ·  loading full-res…`;
     await ensureFullResSource(node, cellIndex);
     refreshCropEditor(node);
     renderSetsTray(node);
@@ -1304,7 +1622,7 @@ function refreshCropEditor(node) {
         if (upN > 1) resNote += `  ·  ×${upN} → ${ow * upN}×${oh * upN}`;
     }
     ui.cropMeta.textContent =
-        `Set ${setIdx + 1}  ·  frame ${cellIndex}` +
+        `${getSetName(node, setIdx)}  ·  video ${fidVideo(cellIndex)}  ·  frame ${fidFrame(cellIndex)}` +
         `  ·  L${pct(crop.l)} T${pct(crop.t)} R${pct(crop.r)} B${pct(crop.b)}` +
         resNote;
     drawCropEditor(ui, setIdx, cellIndex, getCropMode(node));
@@ -1375,10 +1693,19 @@ function setupPlaybackControls(node) {
         ui.playScrub.value = "0";
     });
     ui.playVideo.addEventListener("error", () => {
-        if (ui.playVideo.getAttribute("src")) {
-            ui.playTime.textContent =
-                "Browser cannot play this video (codec?) — Grid/Crop still work";
+        const src = ui.playVideo.getAttribute("src");
+        if (!src || ui._zipMode) return;
+        if (!src.includes("&transcode=1") && !src.startsWith("blob:")) {
+            // The browser can't decode it: retry with a converted (cached) copy
+            ui._transcodeSet.add(src);
+            ui.playTime.textContent = "Codec not supported by the browser — converting a playable copy…";
+            syncPlayback(node, { forcePlay: true });
+            return;
         }
+        // Even the converted copy shows no frames: leave it out of Random / Playback picks
+        ui.playTime.textContent =
+            "Cannot play this video (no frames, even after conversion — is ffmpeg installed?). Excluded from Random picks.";
+        markBadVideo(node);
     });
 
     // --- Add / remove the shown frame (top-right button) ---
@@ -1443,14 +1770,23 @@ function setupPlaybackControls(node) {
 /** URL the Playback Mode <video> should stream for the node's current video. */
 function resolvePlaybackUrl(node) {
     const ui = node._vgsPreview;
-    if (!ui) return null;
+    if (!ui || ui._zipMode) return null;
     if (ui._previewMode === "blob" && ui._blobUrl) return ui._blobUrl;
     const query = resolveCurrentVideoQuery(node);
     if (!query) return null;
     // Our own route handles absolute paths AND input/ filenames (incl. subfolders)
-    return api.apiURL(
+    const base = api.apiURL(
         `/videogridsampler/view?${new URLSearchParams(query).toString()}`
     );
+    const ext = String(query.path || query.filename || "").split(".").pop().toLowerCase();
+    // Browsers can't decode these (DivX/Xvid "DX50", FLV, WMV, AVI, MPEG-1/2, VOB…):
+    // ask the server for a converted, cached copy (the original is still what
+    // Grid/Crop/Run read). Other files are tried directly and converted on error.
+    if (ui._transcodeSet.has(base) || NEEDS_TRANSCODE_EXTS.has(ext)) {
+        ui._transcodeBase = base;
+        return base + "&transcode=1";
+    }
+    return base;
 }
 
 /**
@@ -1466,7 +1802,9 @@ function syncPlayback(node, { forcePlay = true } = {}) {
         ui.playVideo.removeAttribute("src");
         ui.playVideo.load();
         ui.playScrub.value = "0";
-        ui.playTime.textContent = "No video loaded";
+        ui.playTime.textContent = ui._zipMode
+            ? "Playback isn't available for a Character ZIP (it holds frames, not video)"
+            : "No video loaded";
         return;
     }
     const changed = ui.playVideo.getAttribute("src") !== url;
@@ -1474,7 +1812,9 @@ function syncPlayback(node, { forcePlay = true } = {}) {
         ui.playVideo.src = url;
         ui.playVideo.load();
         ui.playScrub.value = "0";
-        ui.playTime.textContent = "Loading…";
+        ui.playTime.textContent = url.includes("&transcode=1")
+            ? "Converting a playable copy (first time only, then cached)…"
+            : "Loading…";
     }
     if (forcePlay || changed) {
         const p = ui.playVideo.play();
@@ -1505,10 +1845,10 @@ function currentPlaybackFrame(ui) {
     return Math.max(0, f);
 }
 
-function highlightTrayFrame(ui, frame) {
+function highlightTrayFrame(ui, fid) {
     if (!ui?.setsTray) return;
     for (const el of ui.setsTray.querySelectorAll("[data-cell-index]")) {
-        const on = frame != null && parseInt(el.dataset.cellIndex, 10) === frame;
+        const on = fid != null && parseInt(el.dataset.cellIndex, 10) === fid;
         el.style.boxShadow = on ? "0 0 0 2px #fff" : "none";
     }
 }
@@ -1521,50 +1861,56 @@ function updatePlayAddBtn(node) {
         : null;
     if (f == null) {
         ui.playAddBtn.textContent = "＋";
-        ui.playAddBtn.title = "Add the shown frame to all sets";
+        ui.playAddBtn.title = "Add the shown frame to all sets (starts excluded)";
         ui.playAddBtn.disabled = true;
         highlightTrayFrame(ui, null);
         return;
     }
     ui.playAddBtn.disabled = false;
-    const inSets = ui.pool.has(f);
+    const fid = fidForCurrentFrame(node, f, false);
+    const inSets = fid != null && ui.pool.has(fid);
     ui.playAddBtn.textContent = inSets ? `－ ${f}` : `＋ ${f}`;
     ui.playAddBtn.title = inSets
         ? `Remove frame ${f} from all sets`
-        : `Add frame ${f} to all sets`;
+        : `Add frame ${f} to all sets (starts excluded)`;
     ui.playAddBtn.style.borderColor = inSets ? "#4af" : "rgba(255,255,255,0.35)";
-    highlightTrayFrame(ui, ui.viewMode === "playback" ? f : null);
+    highlightTrayFrame(ui, ui.viewMode === "playback" ? fid : null);
 }
 
 async function togglePlaybackFrame(node) {
     const ui = ensurePreviewUI(node);
     const frame = currentPlaybackFrame(ui);
-    if (frame == null) return;
-    if (ui.pool.has(frame)) {
-        removeFrameFromAll(node, frame);
+    if (frame == null || ui._zipMode) return;
+    const existing = fidForCurrentFrame(node, frame, false);
+    if (existing != null && ui.pool.has(existing)) {
+        removeFrameFromAll(node, existing);
         onSelectionChanged(node);
         return;
     }
-    if (!frameSourceImg(ui, frame)) {
-        const v = ui.playVideo;
-        let done = false;
-        try {
-            if (v.videoWidth) {
-                const oc = snapshotToCanvas(v, v.videoWidth, v.videoHeight);
-                storeFrameImage(ui, frame, { src: oc });
-                done = true;
-            }
-        } catch (err) {
-            console.warn("[VideoGridSampler] playback snapshot failed, using server frame", err);
-        }
-        if (!done) {
+    const fid = fidForCurrentFrame(node, frame, true);
+    if (!frameSourceImg(ui, fid)) {
+        if (ui.gridImgs[frame]) {
+            storeFrameImage(ui, fid, { src: ui.gridImgs[frame] });
+        } else {
+            const v = ui.playVideo;
+            let done = false;
             try {
-                const im = await fetchFrameImage(node, frame, { maxSide: 256 });
-                if (im) storeFrameImage(ui, frame, { src: im });
-            } catch (_) {}
+                if (v.videoWidth) {
+                    storeFrameImage(ui, fid, { src: snapshotToCanvas(v, v.videoWidth, v.videoHeight) });
+                    done = true;
+                }
+            } catch (err) {
+                console.warn("[VideoGridSampler] playback snapshot failed, using server frame", err);
+            }
+            if (!done) {
+                try {
+                    const im = await fetchFrameImage(node, fid, { maxSide: 256 });
+                    if (im) storeFrameImage(ui, fid, { src: im });
+                } catch (_) {}
+            }
         }
     }
-    addFrameToAll(node, frame);
+    addFrameToAll(node, fid);
     onSelectionChanged(node);
 }
 
@@ -1676,6 +2022,42 @@ function shuffleInPlace(a) {
     return a;
 }
 
+/** Keys identifying a file in the "bad" set (absolute path/filename, and path-context + label). */
+function badKeysForFile(ctx, file) {
+    return [String(file.path || file.filename), (ctx.override || "input") + "\u0001" + file.label];
+}
+
+function isBadFile(ui, ctx, file) {
+    return badKeysForFile(ctx, file).some((k) => ui.rnd.bad.has(k));
+}
+
+/** The current video produced no frames: never pick it again (this session). */
+function markBadVideo(node) {
+    const ui = node._vgsPreview;
+    if (!ui) return;
+    const q = resolveCurrentVideoQuery(node);
+    const name = getWidget(node, "video")?.value;
+    if (q) ui.rnd.bad.add(String(q.path || q.filename));
+    if (name) ui.rnd.bad.add((getOverride(node) || "input") + "\u0001" + name);
+    purgeBadFromPool(node);
+}
+
+function purgeBadFromPool(node) {
+    const ui = node._vgsPreview;
+    const pool = ui?.rnd.pool;
+    if (!pool) return;
+    const bad = (f) => isBadFile(ui, pool.ctx, f);
+    if (pool.files) pool.files = pool.files.filter((f) => !bad(f));
+    pool.bag = pool.bag.filter((f) => !bad(f));
+    pool.ready = pool.ready.filter((p) => !bad(p));
+    if (ui.rnd.shown) {
+        ui.rnd.shown.picks = ui.rnd.shown.picks.filter((p) => !bad(p));
+        fillShown(node);
+    }
+    kickPump(node);
+    if (ui.viewMode === "random") scheduleRandomRender(node);
+}
+
 function newRandomPool(node, ctx) {
     const pool = {
         key: randomCtxKey(ctx),
@@ -1701,6 +2083,7 @@ function newRandomPool(node, ctx) {
         } else {
             const terms = ctx.query.toLowerCase().split(/\s+/).filter(Boolean);
             const root = String(listing.dir).replace(/[/\\]+$/, "");
+            const ui0 = node._vgsPreview;
             pool.files = listing.files
                 .filter((f) => {
                     // Unchecked "Include directory names": match the file name only
@@ -1711,7 +2094,8 @@ function newRandomPool(node, ctx) {
                     ctx.override
                         ? { path: (root + "/" + f).replace(/\\/g, "/"), label: f }
                         : { filename: f, label: f }
-                );
+                )
+                .filter((f) => !isBadFile(ui0, ctx, f));
         }
         onPoolProgress(node, pool);
     })();
@@ -1795,24 +2179,40 @@ async function makeRandomPick(node, pool) {
     if (!pool.bag.length) pool.bag = shuffleInPlace(pool.files.slice());
     const file = pool.bag.pop();
     const target = file.path ? { path: file.path } : { filename: file.filename };
+    const ui = node._vgsPreview;
+    const reject = () => {
+        // Attempted but no usable frames: exclude from Random Mode / Playback picks
+        if (!pool.dead && ui) {
+            for (const k of badKeysForFile(pool.ctx, file)) ui.rnd.bad.add(k);
+            pool.files = pool.files.filter((f) => f !== file);
+            pool.bag = pool.bag.filter((f) => f !== file);
+        }
+        return null;
+    };
     const infoResp = await api.fetchApi(
         `/videogridsampler/info?${new URLSearchParams(target).toString()}`
     );
     const info = await infoResp.json();
-    if (!info.ok || pool.dead) return null;
+    if (pool.dead) return null;
+    if (!info.ok || !(info.total_frames > 0)) return reject();
     const tf = Math.max(1, info.total_frames || 1);
     const offset = Math.max(1, Math.floor(tf / 20)); // avoid fade-in
     const span = Math.max(1, tf - offset);
     const frameIndex = Math.min(tf - 1, offset + Math.floor(Math.random() * span));
-    const img = await loadImageUrl(
-        api.apiURL(
-            `/videogridsampler/frame?${new URLSearchParams({
-                ...target,
-                index: String(frameIndex),
-                max_side: "256",
-            }).toString()}`
-        )
-    );
+    let img;
+    try {
+        img = await loadImageUrl(
+            api.apiURL(
+                `/videogridsampler/frame?${new URLSearchParams({
+                    ...target,
+                    index: String(frameIndex),
+                    max_side: "256",
+                }).toString()}`
+            )
+        );
+    } catch (_) {
+        return reject(); // no frame could be read
+    }
     if (pool.dead) return null;
     return { ...file, frameIndex, img, totalFrames: tf };
 }
@@ -2087,46 +2487,6 @@ function setupCropHandles(node) {
 
 // --- Path / upload / random (unchanged behavior) ---
 
-async function applySetPathBrowserFallback(node, file) {
-    const ui = ensurePreviewUI(node);
-    const videoW = getWidget(node, "video");
-    const hasPath =
-        file.path && typeof file.path === "string" && file.path.length > 1;
-    // video_path_override is never written here — the person types it.
-
-    if (hasPath) {
-        const fullPath = file.path;
-        const dir = dirnameFromPath(fullPath);
-        const name = basenameFromPath(fullPath);
-        if (videoW) {
-            videoW.value = name;
-            if (videoW.inputEl) videoW.inputEl.value = name;
-        }
-        const blobUrl = URL.createObjectURL(file);
-        ui._blobUrl = blobUrl;
-        ui._previewMode = "blob";
-        ui._absolutePath = fullPath;
-        ui.videoEl.src = blobUrl;
-        await loadGridFromCurrentVideo(node);
-        ui.status.textContent =
-            `Preview only — type this into video_path_override for Run: ${dir}`;
-        return;
-    }
-
-    if (videoW) {
-        videoW.value = file.name;
-        if (videoW.inputEl) videoW.inputEl.value = file.name;
-    }
-    const blobUrl = URL.createObjectURL(file);
-    ui._blobUrl = blobUrl;
-    ui._previewMode = "blob";
-    ui._absolutePath = null;
-    ui.videoEl.src = blobUrl;
-    await loadGridFromCurrentVideo(node);
-    ui.status.textContent =
-        "Preview only — type a directory into video_path_override for Run.";
-}
-
 async function pickRandomVideo(node) {
     const ui = ensurePreviewUI(node);
     // In Random Mode the button re-rolls the displayed list (next one is already queued)
@@ -2210,6 +2570,7 @@ function rebuildGrid(node, gridSize, totalCells, { keepSelection = false } = {})
     gridWrap.style.gridTemplateColumns = `repeat(${gridSize}, 1fr)`;
     ui.cells = [];
     ui.frameIndices = [];
+    ui.gridImgs = {};
     if (!keepSelection) {
         // New video: frame numbers from the old video are meaningless
         ui.pool = new Set();
@@ -2275,7 +2636,9 @@ function rebuildGrid(node, gridSize, totalCells, { keepSelection = false } = {})
         gridWrap.appendChild(cell);
         ui.cells.push({ el: cell, canvas, label });
     }
-    syncSelectedWidget(node);
+    // Only when the selection was actually reset. (Re-syncing here would overwrite the
+    // values a workflow just loaded, before the restore step could read them.)
+    if (!keepSelection) syncSelectedWidget(node);
     renderSetsTray(node);
 }
 
@@ -2283,37 +2646,34 @@ function updateAllCellStyles(node) {
     const ui = node._vgsPreview;
     if (!ui) return;
     for (let i = 0; i < ui.cells.length; i++) {
-        const f = ui.frameIndices[i];
-        const on = f != null && ui.pool.has(f);
+        const fid = cellFid(node, i, false);
+        const on = fid != null && ui.pool.has(fid);
         ui.cells[i].el.style.borderColor = on ? "#4af" : "transparent";
         ui.cells[i].el.style.opacity = on ? "1" : "0.45";
     }
 }
 
 /**
- * Selection model: a frame (by video frame number) is either in the pool or
- * not. Every pooled frame is present in EVERY active set; per set it is either
- * "used" (included in the output) or excluded, and may carry its own crop.
+ * Selection model: a frame (fid = video number + frame number) is either in the
+ * pool or not. Every pooled frame is present in EVERY active set; per set it is
+ * either included (used in the output) or excluded, and may carry its own crop.
+ * New frames start EXCLUDED in every set — drag them into the included side.
  */
-function addFrameToAll(node, frame) {
+function addFrameToAll(node, fid) {
     const ui = node._vgsPreview;
-    if (!ui || ui.pool.has(frame)) return;
-    const n = getNumSets(node);
-    ui.pool.add(frame);
-    for (let s = 0; s < n; s++) {
-        if (!ui.sets[s].includes(frame)) ui.sets[s].push(frame);
-    }
+    if (!ui || ui.pool.has(fid)) return;
+    ui.pool.add(fid);
 }
 
-function removeFrameFromAll(node, frame) {
+function removeFrameFromAll(node, fid) {
     const ui = node._vgsPreview;
     if (!ui) return;
-    ui.pool.delete(frame);
+    ui.pool.delete(fid);
     for (let s = 0; s < 3; s++) {
-        ui.sets[s] = ui.sets[s].filter((x) => x !== frame);
-        delete ui.crops[cropKey(s, frame)];
+        ui.sets[s] = ui.sets[s].filter((x) => x !== fid);
+        delete ui.crops[cropKey(s, fid)];
     }
-    if (ui.cropTarget && ui.cropTarget.cellIndex === frame) {
+    if (ui.cropTarget && ui.cropTarget.cellIndex === fid) {
         ui.cropTarget = null;
         if (ui.viewMode === "crop") refreshCropEditor(node);
     }
@@ -2327,18 +2687,88 @@ function onSelectionChanged(node) {
     updatePlayAddBtn(node);
 }
 
-function toggleFrame(node, frame) {
-    const ui = node._vgsPreview;
-    if (!ui || frame == null) return;
-    if (ui.pool.has(frame)) removeFrameFromAll(node, frame);
-    else addFrameToAll(node, frame);
-    onSelectionChanged(node);
-}
-
+/** Click on grid cell i: add its frame to the pool (excluded everywhere) or remove it. */
 function toggleCell(node, index) {
     const ui = node._vgsPreview;
     if (!ui) return;
-    toggleFrame(node, ui.frameIndices[index]);
+    const f = ui.frameIndices[index];
+    if (f == null) return;
+    const existing = cellFid(node, index, false);
+    if (existing != null && ui.pool.has(existing)) {
+        removeFrameFromAll(node, existing);
+        onSelectionChanged(node);
+        return;
+    }
+    const fid = cellFid(node, index, true);
+    if (ui.gridImgs[f] && !ui.frameStore[fid]?.src) storeFrameImage(ui, fid, { src: ui.gridImgs[f] });
+    addFrameToAll(node, fid);
+    onSelectionChanged(node);
+}
+
+/** "Reset frames": empty every set, forget all numbered videos. */
+function resetAllFrames(node) {
+    const ui = node._vgsPreview;
+    if (!ui) return;
+    if (ui.pool.size && !window.confirm(`Remove all ${ui.pool.size} frame(s) from every set and clear the Videos tray?`)) return;
+    ui.pool = new Set();
+    ui.sets = [[], [], []];
+    ui.crops = {};
+    ui.frameStore = {};
+    ui.cropTarget = null;
+    ui.videos = new Map();
+    ui.nextVideoNum = 1;
+    syncCropsWidget(node);
+    if (ui.viewMode === "crop") setViewMode(node, "grid");
+    onSelectionChanged(node);
+}
+
+/** The X on a video in the Videos tray: remove ALL of that video's frames. */
+function removeVideoFrames(node, id) {
+    const ui = node._vgsPreview;
+    if (!ui) return;
+    for (const f of [...ui.pool]) if (fidVideo(f) === id) removeFrameFromAll(node, f);
+    for (const k of Object.keys(ui.frameStore)) if (fidVideo(Number(k)) === id) delete ui.frameStore[k];
+    ui.videos.delete(id);
+    onSelectionChanged(node);
+}
+
+/** Click on a video in the Videos tray: switch to that video (selection is untouched). */
+async function switchToVideo(node, id) {
+    const ui = node._vgsPreview;
+    const v = ui?.videos.get(id);
+    if (!v) return;
+    const ref = v.zip ? v.zip.ref : v.ref;
+    const key = v.zip ? v.zip.key : v.key;
+    if (ui.viewMode === "random" || ui.viewMode === "crop") setViewMode(node, "grid");
+    if (key === ui._loadedVideoKey) return; // already showing it
+    const videoW = getWidget(node, "video");
+    if (videoW && v.vname) {
+        videoW.value = v.vname;
+        if (videoW.inputEl) videoW.inputEl.value = v.vname;
+    }
+    revokeBlobUrl(node);
+    if (ref.path) {
+        ui._previewMode = "server-path";
+        ui._absolutePath = ref.path;
+        ui.status.textContent = `Switching to ${v.name}…`;
+        await loadGridFromServerFrames(node, ref);
+    } else {
+        ui._previewMode = "server";
+        ui._absolutePath = null;
+        if (videoW?.callback) videoW.callback(v.vname);
+        else refreshPreview(node);
+    }
+}
+
+/** JSON entry describing a numbered video (read by the node: nodes.py parse_multi_selection). */
+function videoJsonEntry(v) {
+    const refJ = (r) => ({
+        p: r.path || null,
+        f: r.filename || r.alt_filename || baseName(r.path),
+    });
+    return v.zip
+        ? { z: refJ(v.zip.ref), vn: v.zip.vn, n: v.name, t: v.total }
+        : { ...refJ(v.ref), n: v.name, t: v.total };
 }
 
 function syncSelectedWidget(node) {
@@ -2346,13 +2776,19 @@ function syncSelectedWidget(node) {
     const w = getWidget(node, "selected_indices");
     if (!w || !ui) return;
     const n = getNumSets(node);
-    const any = ui.sets.slice(0, n).some((s) => s.length);
-    if (!any) w.value = "none";
-    else {
-        // "frames:" prefix → values are VIDEO FRAME NUMBERS (not grid cells)
-        const parts = [];
-        for (let i = 0; i < n; i++) parts.push(ui.sets[i].join(","));
-        w.value = "frames:" + parts.join("|");
+    if (!ui.pool.size && !ui.videos.size) {
+        w.value = "none";
+    } else {
+        // JSON: numbered videos, the included frames of each set (fids), and the whole
+        // pool (so excluded frames survive a reload). Run only reads "v" and "s".
+        const v = {};
+        for (const [id, vid] of ui.videos) v[id] = videoJsonEntry(vid);
+        w.value = JSON.stringify({
+            v,
+            s: ui.sets.slice(0, n),
+            p: [...ui.pool].sort((a, b) => a - b),
+            nx: ui.nextVideoNum,
+        });
     }
     if (w.inputEl) w.inputEl.value = w.value;
     node.setDirtyCanvas(true, true);
@@ -2384,9 +2820,18 @@ function makeThumbEl(ui, node, cellIndex, setIdx, zone) {
         borderRadius: "3px",
         overflow: "hidden",
         cursor: "grab",
-        border: isCropped(ui, setIdx, cellIndex)
-            ? `2px solid ${SET_COLORS[setIdx]}`
-            : `1px solid ${zone === "used" ? SET_COLORS[setIdx] : "#555"}`,
+        // Outline is ALWAYS present: green = cropped, red = uncropped.
+        // (The set colour stays on the row, its label and the drop strips.)
+        // The image selected in Crop Mode gets the thick (2px) outline, the rest 1px.
+        border: `${
+            ui.viewMode === "crop" &&
+            ui.cropTarget &&
+            ui.cropTarget.setIdx === setIdx &&
+            ui.cropTarget.cellIndex === cellIndex
+                ? 2
+                : 1
+        }px solid ${isCropped(ui, setIdx, cellIndex) ? CROP_CROPPED_COLOR : CROP_UNCROPPED_COLOR}`,
+        boxSizing: "border-box",
         position: "relative",
         flexShrink: "0",
         background: "#000",
@@ -2403,18 +2848,25 @@ function makeThumbEl(ui, node, cellIndex, setIdx, zone) {
     thumb.appendChild(canvas);
     drawCroppedToCanvas(ui, setIdx, cellIndex, canvas, thumbW * 2, THUMB_SIZE * 2);
 
-    const tag = document.createElement("span");
-    tag.textContent = String(cellIndex);
-    Object.assign(tag.style, {
+    // bottom-right: frame number · bottom-left: video number (same as in the Videos tray)
+    const tagStyle = {
         position: "absolute",
         bottom: "1px",
-        left: "2px",
         fontSize: "9px",
         color: "#fff",
         textShadow: "0 0 2px #000",
         pointerEvents: "none",
-    });
+    };
+    const tag = document.createElement("span");
+    tag.textContent = String(fidFrame(cellIndex));
+    Object.assign(tag.style, tagStyle, { right: "2px" });
     thumb.appendChild(tag);
+    const vtag = document.createElement("span");
+    vtag.textContent = String(fidVideo(cellIndex));
+    vtag.title = `Video ${fidVideo(cellIndex)}`;
+    Object.assign(vtag.style, tagStyle, { left: "2px" });
+    thumb.appendChild(vtag);
+    thumb.title = `Video ${fidVideo(cellIndex)} · frame ${fidFrame(cellIndex)}`;
 
     if (isCropped(ui, setIdx, cellIndex)) {
         const badge = document.createElement("span");
@@ -2432,7 +2884,7 @@ function makeThumbEl(ui, node, cellIndex, setIdx, zone) {
     // Small × (top-right): remove this frame from ALL sets
     const del = document.createElement("span");
     del.textContent = "×";
-    del.title = `Remove frame ${cellIndex} from all sets`;
+    del.title = `Remove video ${fidVideo(cellIndex)} frame ${fidFrame(cellIndex)} from all sets`;
     Object.assign(del.style, {
         position: "absolute",
         top: "0",
@@ -2493,10 +2945,35 @@ function applyDropToSet(ui, setIdx, cellIndex, toZone, beforeCellIndex) {
     ui.sets[setIdx] = arr;
 }
 
+// Set rows are strictly ONE thumbnail line tall; more frames scroll sideways.
+const TRAY_GAP = 4;
+const TRAY_STRIP_MAX = THUMB_SIZE + 16; // one line of thumbs + padding + a thin scrollbar
+const VIDEO_THUMB = 44;
+
+/** Remember every [data-strip] scroll position inside `root` (they are lost when we rebuild). */
+function captureStripScroll(root) {
+    const saved = {};
+    if (!root) return saved;
+    for (const st of root.querySelectorAll("[data-strip]")) {
+        saved[st.dataset.strip] = [st.scrollLeft || 0, st.scrollTop || 0];
+    }
+    return saved;
+}
+
+function restoreStripScroll(strip, saved) {
+    const v = saved[strip.dataset.strip];
+    if (!v) return;
+    strip.scrollLeft = v[0];
+    strip.scrollTop = v[1];
+}
+
 function renderSetsTray(node) {
     const ui = ensurePreviewUI(node);
     if (!ui?.setsTray) return;
+    renderVideoTray(node);
     const n = getNumSets(node);
+    // Moving an image between included/excluded must not jump the strips back to the start
+    const savedScroll = captureStripScroll(ui.setsTray);
     ui.setsTray.innerHTML = "";
     const poolList = Array.from(ui.pool).sort((a, b) => a - b);
 
@@ -2509,7 +2986,7 @@ function renderSetsTray(node) {
             padding: "4px",
         });
         hint.textContent =
-            "Select frames in Grid or Playback Mode — they fill every set; drag right to exclude";
+            "Select frames in Grid or Playback Mode — they start excluded in every set; drag them to the left (included) side";
         ui.setsTray.appendChild(hint);
         return;
     }
@@ -2517,18 +2994,20 @@ function renderSetsTray(node) {
     for (let s = 0; s < n; s++) {
         ui.sets[s] = ui.sets[s].filter((x) => ui.pool.has(x));
         const used = ui.sets[s];
-        const unused = poolList.filter((x) => !used.includes(x));
-        // Fluid flex: used grows; unused stays ~10% when empty, shares when filled
+        const usedSet = new Set(used);
+        const unused = poolList.filter((x) => !usedSet.has(x));
+        // Fluid flex: used grows; excluded keeps ~28% (10% when empty)
         const unusedFlex = unused.length === 0 ? "0 0 10%" : "0 1 28%";
         const usedFlex = "1 1 auto";
 
         const row = document.createElement("div");
         Object.assign(row.style, {
             display: "flex",
-            alignItems: "center",
+            alignItems: "flex-start",
             gap: "4px",
             minHeight: `${THUMB_SIZE + 8}px`,
-            padding: "3px 4px",
+            maxHeight: `${TRAY_STRIP_MAX + 8}px`,
+            padding: "2px 4px",
             borderRadius: "4px",
             border: `1px solid ${SET_COLORS[s]}33`,
             background: "#151515",
@@ -2536,44 +3015,61 @@ function renderSetsTray(node) {
         });
 
         const label = document.createElement("span");
-        label.textContent = `Set ${s + 1}`;
+        label.textContent = getSetName(node, s);
+        label.title = getSetName(node, s);
         Object.assign(label.style, {
             fontSize: "10px",
             fontWeight: "bold",
             color: SET_COLORS[s],
             flexShrink: "0",
-            width: "36px",
+            width: "56px",
+            overflow: "hidden",
+            textOverflow: "ellipsis",
+            whiteSpace: "nowrap",
+            alignSelf: "center",
         });
         row.appendChild(label);
 
         const usedStrip = document.createElement("div");
         Object.assign(usedStrip.style, {
             display: "flex",
-            gap: "4px",
-            flexWrap: "wrap",
+            gap: `${TRAY_GAP}px`,
+            flexWrap: "nowrap", // strictly one line…
             alignItems: "center",
             minHeight: `${THUMB_SIZE}px`,
+            maxHeight: `${TRAY_STRIP_MAX}px`,
+            overflowX: "auto", // …the rest scrolls sideways
+            overflowY: "hidden",
+            scrollbarWidth: "thin",
             minWidth: "48px",
             flex: usedFlex,
             padding: "2px",
             borderRadius: "3px",
+            boxSizing: "border-box",
         });
         usedStrip.dataset.zone = "used";
+        usedStrip.dataset.strip = `${s}:used`;
 
         const unusedStrip = document.createElement("div");
         Object.assign(unusedStrip.style, {
             display: "flex",
-            gap: "4px",
-            flexWrap: "wrap",
+            flexWrap: "nowrap", // one line here too
+            gap: `${TRAY_GAP}px`,
             alignItems: "center",
             minHeight: `${THUMB_SIZE}px`,
+            maxHeight: `${TRAY_STRIP_MAX}px`,
+            overflowX: "auto",
+            overflowY: "hidden",
+            scrollbarWidth: "thin",
             minWidth: "24px",
             flex: unusedFlex,
             padding: "2px",
             borderRadius: "3px",
             background: "#0e0e0e",
+            boxSizing: "border-box",
         });
         unusedStrip.dataset.zone = "unused";
+        unusedStrip.dataset.strip = `${s}:unused`;
 
         const bindZone = (strip, zone) => {
             strip.addEventListener("dragover", (e) => {
@@ -2595,7 +3091,6 @@ function renderSetsTray(node) {
                 } catch (_) {
                     return;
                 }
-                // Only accept drops for this set (or allow cross-set move of membership)
                 const cellIndex = payload.cellIndex;
                 if (cellIndex == null) return;
                 const targetThumb = e.target.closest?.("[data-cell-index]");
@@ -2625,17 +3120,11 @@ function renderSetsTray(node) {
         if (!unused.length) {
             const empty = document.createElement("span");
             empty.textContent = "→";
-            Object.assign(empty.style, {
-                fontSize: "9px",
-                color: "#333",
-                padding: "0 4px",
-            });
+            Object.assign(empty.style, { fontSize: "9px", color: "#333", padding: "0 4px" });
             unusedStrip.appendChild(empty);
         } else {
             for (const cellIndex of unused) {
-                unusedStrip.appendChild(
-                    makeThumbEl(ui, node, cellIndex, s, "unused")
-                );
+                unusedStrip.appendChild(makeThumbEl(ui, node, cellIndex, s, "unused"));
             }
         }
 
@@ -2648,14 +3137,213 @@ function renderSetsTray(node) {
             flexShrink: "0",
             borderRadius: "1px",
         });
-        sep.title = "← used (output)  |  excluded →";
+        sep.title = "← included (output)  |  excluded →";
 
         row.appendChild(usedStrip);
         row.appendChild(sep);
         row.appendChild(unusedStrip);
         ui.setsTray.appendChild(row);
+        // Only meaningful once attached (layout exists); thumbs never shrink inside a strip
+        for (const st of [usedStrip, unusedStrip]) {
+            for (const th of st.children) th.style.flexShrink = "0";
+            restoreStripScroll(st, savedScroll);
+        }
     }
-    if (ui.viewMode === "playback") highlightTrayFrame(ui, currentPlaybackFrame(ui));
+    if (ui.viewMode === "playback") {
+        highlightTrayFrame(ui, fidForCurrentFrame(node, currentPlaybackFrame(ui), false));
+    }
+}
+
+/**
+ * Which image represents a video in the Videos tray, best first:
+ *   an included frame that is cropped → an included frame → an excluded frame that
+ *   is cropped → an excluded frame → a random frame of the video (its cover).
+ */
+function videoTrayChoice(ui, id, nSets) {
+    const lo = id * FID_BASE;
+    const hi = lo + FID_BASE;
+    let best = null;
+    let rank = 99;
+    const consider = (fid, set, r) => {
+        if (r < rank || (r === rank && best && fid < best.fid && r >= 2)) {
+            best = { fid, set };
+            rank = r;
+        }
+    };
+    const includedSomewhere = new Set();
+    for (let s = 0; s < nSets; s++) {
+        for (const f of ui.sets[s]) {
+            if (f < lo || f >= hi) continue;
+            includedSomewhere.add(f);
+            consider(f, s, isCropped(ui, s, f) ? 0 : 1);
+        }
+    }
+    if (best) return best;
+    for (const f of ui.pool) {
+        if (f < lo || f >= hi || includedSomewhere.has(f)) continue;
+        let cropSet = -1;
+        for (let s = 0; s < nSets && cropSet < 0; s++) if (isCropped(ui, s, f)) cropSet = s;
+        consider(f, Math.max(0, cropSet), cropSet >= 0 ? 2 : 3);
+    }
+    return best || { fid: null, set: 0 };
+}
+
+/** The "Videos" tray: every numbered video, one representative image each. */
+function renderVideoTray(node) {
+    const ui = node._vgsPreview;
+    if (!ui?.videoTray) return;
+    const tray = ui.videoTray;
+    const savedScroll = captureStripScroll(tray);
+    tray.innerHTML = "";
+    const nSets = getNumSets(node);
+
+    const label = document.createElement("span");
+    label.textContent = "Videos"; // fixed name (set_names does not apply)
+    Object.assign(label.style, {
+        fontSize: "10px",
+        fontWeight: "bold",
+        color: "#bbb",
+        flexShrink: "0",
+        width: "56px",
+        alignSelf: "center",
+    });
+    tray.appendChild(label);
+
+    const strip = document.createElement("div");
+    Object.assign(strip.style, {
+        display: "flex",
+        flexWrap: "nowrap", // one line; scrolls sideways
+        alignItems: "center",
+        gap: `${TRAY_GAP}px`,
+        flex: "1 1 auto",
+        minWidth: "0",
+        minHeight: `${VIDEO_THUMB}px`,
+        maxHeight: `${VIDEO_THUMB + 16}px`,
+        overflowX: "auto",
+        overflowY: "hidden",
+        scrollbarWidth: "thin",
+        padding: "2px",
+        boxSizing: "border-box",
+    });
+    strip.dataset.strip = "videos";
+    tray.appendChild(strip);
+
+    if (!ui.videos.size) {
+        const hint = document.createElement("span");
+        hint.textContent = "Videos you take frames from appear here — click one to switch to it; × removes it";
+        Object.assign(hint.style, { fontSize: "10px", color: "#666" });
+        strip.appendChild(hint);
+        return;
+    }
+
+    for (const [id, v] of ui.videos) {
+        const choice = videoTrayChoice(ui, id, nSets);
+        let drawFrom = null; // frame image, or the cover
+        if (choice.fid != null && frameSourceImg(ui, choice.fid)) drawFrom = "frame";
+        else if (v.cover) drawFrom = "cover";
+        else ensureVideoCover(node, v);
+
+        let aspect = 16 / 9;
+        if (drawFrom === "frame") {
+            const src = frameSourceImg(ui, choice.fid);
+            const c = getCrop(ui, choice.set, choice.fid);
+            const [sw, sh] = elDims(src);
+            aspect = (sw * (1 - c.l - c.r)) / Math.max(1e-6, sh * (1 - c.t - c.b));
+        } else if (drawFrom === "cover") {
+            const [sw, sh] = elDims(v.cover);
+            aspect = sw && sh ? sw / sh : aspect;
+        }
+        const w = Math.round(Math.max(VIDEO_THUMB * 0.6, Math.min(VIDEO_THUMB * 2, VIDEO_THUMB * aspect)));
+        const isCurrent = (v.zip ? v.zip.key : v.key) === ui._loadedVideoKey;
+
+        const item = document.createElement("div");
+        item.dataset.videoId = String(id);
+        Object.assign(item.style, {
+            position: "relative",
+            width: `${w}px`,
+            height: `${VIDEO_THUMB}px`,
+            flexShrink: "0",
+            borderRadius: "3px",
+            overflow: "hidden",
+            cursor: "pointer",
+            background: "#000",
+            boxSizing: "border-box",
+            border: isCurrent ? "2px solid #4af" : "1px solid #666",
+        });
+        item.title = `Video ${id}: ${v.name}${isCurrent ? " (showing)" : " — click to switch to it"}`;
+        const canvas = document.createElement("canvas");
+        Object.assign(canvas.style, {
+            width: "100%", height: "100%", display: "block", pointerEvents: "none",
+        });
+        item.appendChild(canvas);
+        if (drawFrom === "frame") {
+            drawCroppedToCanvas(ui, choice.set, choice.fid, canvas, w * 2, VIDEO_THUMB * 2);
+        } else {
+            canvas.width = w * 2;
+            canvas.height = VIDEO_THUMB * 2;
+            const ctx = canvas.getContext("2d");
+            ctx.fillStyle = "#000";
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+            if (drawFrom === "cover") {
+                const [sw, sh] = elDims(v.cover);
+                const sc = Math.min(canvas.width / sw, canvas.height / sh);
+                ctx.drawImage(v.cover, (canvas.width - sw * sc) / 2, (canvas.height - sh * sc) / 2, sw * sc, sh * sc);
+            }
+        }
+
+        const num = document.createElement("span");
+        num.textContent = String(id); // matches the video number on set images
+        Object.assign(num.style, {
+            position: "absolute", bottom: "1px", left: "2px", fontSize: "9px",
+            color: "#fff", textShadow: "0 0 2px #000", pointerEvents: "none",
+        });
+        item.appendChild(num);
+
+        // Always offered: removes all of the video's frames (if any) AND the video itself,
+        // so a video with no frames left can't get stuck in the tray.
+        let hasFrames = false;
+        for (const f of ui.pool) if (fidVideo(f) === id) { hasFrames = true; break; }
+        {
+            const del = document.createElement("span");
+            del.textContent = "×";
+            del.title = hasFrames
+                ? `Remove all frames of video ${id} from all sets (and this video from the tray)`
+                : `Remove video ${id} from the tray (it has no frames in any set)`;
+            Object.assign(del.style, {
+                position: "absolute", top: "0", right: "0", width: "14px", height: "14px",
+                lineHeight: "13px", textAlign: "center", fontSize: "12px", color: "#fff",
+                background: "rgba(0,0,0,0.6)", borderRadius: "0 3px 0 3px", cursor: "pointer",
+            });
+            del.addEventListener("mousedown", (e) => e.stopPropagation());
+            del.addEventListener("click", (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                removeVideoFrames(node, id);
+            });
+            item.appendChild(del);
+        }
+        item.addEventListener("click", (e) => {
+            e.stopPropagation();
+            switchToVideo(node, id);
+        });
+        strip.appendChild(item);
+    }
+    restoreStripScroll(strip, savedScroll);
+}
+
+/** A video with no frame image yet (e.g. after reload): fetch one random frame as its cover. */
+async function ensureVideoCover(node, v) {
+    if (v.cover || v._coverPending || !(v.total > 0)) return;
+    v._coverPending = true;
+    try {
+        const frame = Math.min(v.total - 1, Math.floor(v.total * (0.05 + Math.random() * 0.9)));
+        v.cover = await fetchVideoFrameImage(v, frame, { maxSide: 256 });
+        if (v.cover && !node._vgsPreview?._removed) renderVideoTray(node);
+    } catch (_) {
+        /* leave blank */
+    } finally {
+        v._coverPending = false;
+    }
 }
 
 // --- Preview loading ---
@@ -2686,6 +3374,208 @@ function seekVideo(video, time) {
     });
 }
 
+const refFromJson = (e) => (e.p ? { path: e.p, alt_filename: e.f } : { filename: e.f });
+
+/** Parse the selected_indices + crops widgets. JSON = multi-video; "frames:" = older single-video. */
+function parseSelectionWidget(node) {
+    const sel = String(getWidget(node, "selected_indices")?.value || "").trim();
+    const crops = [];
+    for (const item of String(getWidget(node, "crops")?.value || "").split(";")) {
+        const [si, fr, vals] = item.split(":");
+        const v = (vals || "").split(",").map(Number);
+        if (v.length === 4 && v.every(Number.isFinite) && Number.isFinite(+si) && Number.isFinite(+fr)) {
+            crops.push({ set: +si, frame: +fr, l: v[0], t: v[1], r: v[2], b: v[3] });
+        }
+    }
+    if (sel.startsWith("{")) {
+        try {
+            const o = JSON.parse(sel);
+            const sets = (o.s || []).slice(0, 3).map((a) => (a || []).map(Number).filter(Number.isFinite));
+            while (sets.length < 3) sets.push([]);
+            return { legacy: false, videos: o.v || {}, sets, pool: (o.p || []).map(Number), nx: o.nx || 1, crops };
+        } catch (_) {
+            return null;
+        }
+    }
+    if (sel.toLowerCase().startsWith("frames:")) {
+        const sets = sel
+            .slice(7)
+            .split("|")
+            .slice(0, 3)
+            .map((part) =>
+                part.split(",").map((t) => parseInt(t, 10)).filter((n) => Number.isFinite(n) && n >= 0)
+            );
+        while (sets.length < 3) sets.push([]);
+        return { legacy: true, sets, pool: [], videos: {}, nx: 1, crops };
+    }
+    return null;
+}
+
+/** Rebuild the video registry, pool, sets and crops from saved widget values. */
+function restoreSelection(node, saved) {
+    const ui = node._vgsPreview;
+    ui.pool = new Set();
+    ui.sets = [[], [], []];
+    ui.crops = {};
+    ui.videos = new Map();
+    ui.nextVideoNum = 1;
+
+    let sets = saved.sets;
+    let pool = saved.pool;
+    let crops = saved.crops;
+    if (saved.legacy) {
+        // Older workflow: frame numbers of the video that is loaded now → video number 1
+        const id = ui._zipMode
+            ? findZipVideoId(ui, ui._loadedVideoKey, 1) ?? registerZipVideo(node, 1)
+            : findVideoIdByKey(ui, ui._loadedVideoKey) ?? registerCurrentVideo(node);
+        const conv = (f) => makeFid(id, f);
+        sets = sets.map((st) => st.map(conv));
+        crops = crops.map((c) => ({ ...c, frame: conv(c.frame) }));
+    } else {
+        let maxId = 0;
+        for (const [idStr, e] of Object.entries(saved.videos || {})) {
+            const id = Number(idStr);
+            if (!Number.isFinite(id) || id < 1) continue;
+            maxId = Math.max(maxId, id);
+            const zipRef = e.z ? refFromJson(e.z) : null;
+            const ref = e.z ? null : refFromJson(e);
+            ui.videos.set(id, {
+                id,
+                key: e.z ? `z:${videoKeyOfQuery(zipRef)}#${e.vn}` : videoKeyOfQuery(ref),
+                ref,
+                vname: (e.z ? e.z.f : e.f) || "",
+                name: e.n || baseName(e.f || e.z?.f),
+                total: e.t || 0,
+                fps: 24,
+                zip: e.z ? { ref: zipRef, key: videoKeyOfQuery(zipRef), vn: e.vn || 1 } : null,
+                cover: null,
+            });
+        }
+        ui.nextVideoNum = Math.max(saved.nx || 1, maxId + 1);
+    }
+    for (let s = 0; s < 3; s++) {
+        const keep = [];
+        for (const f of sets[s]) if (ui.videos.has(fidVideo(f)) && !keep.includes(f)) keep.push(f);
+        ui.sets[s] = keep;
+        for (const f of keep) ui.pool.add(f);
+    }
+    for (const f of pool) if (ui.videos.has(fidVideo(f))) ui.pool.add(f);
+    for (const c of crops) {
+        if (c.set >= 0 && c.set < 3 && ui.pool.has(c.frame)) {
+            ui.crops[cropKey(c.set, c.frame)] = { l: c.l, t: c.t, r: c.r, b: c.b };
+        }
+    }
+    ui._prevNumSets = getNumSets(node);
+    syncCropsWidget(node);
+    onSelectionChanged(node);
+    return ui.videos.size > 0 || ui.pool.size > 0;
+}
+
+/** Pre-load the sets stored inside a Character ZIP (replaces the current sets and videos). */
+function applyZipInstructions(node, info) {
+    const ui = node._vgsPreview;
+    const zipKey = ui._loadedVideoKey;
+    const q = resolveCurrentVideoQuery(node) || {};
+    ui.videos = new Map();
+    ui.pool = new Set();
+    ui.sets = [[], [], []];
+    ui.crops = {};
+    ui.frameStore = {};
+    ui.cropTarget = null;
+    let maxId = 0;
+    for (const [vnStr, name] of Object.entries(info.videos || {})) {
+        const vn = Number(vnStr);
+        maxId = Math.max(maxId, vn);
+        // A ZIP's video numbers are kept, so the numbers match the saved instructions
+        ui.videos.set(vn, {
+            id: vn,
+            key: `z:${zipKey}#${vn}`,
+            ref: null,
+            vname: String(getWidget(node, "video")?.value || ""),
+            name: baseName(name) || `video ${vn}`,
+            total: info.total_frames || 0,
+            fps: 24,
+            zip: { ref: { ...q }, key: zipKey, vn },
+            cover: null,
+        });
+    }
+    ui.nextVideoNum = maxId + 1;
+
+    const n = Math.max(1, Math.min(3, Math.max(1, ...info.sets.map((x) => x.index))));
+    const nsW = getWidget(node, "num_sets");
+    if (nsW && nsW.value !== n) {
+        nsW.value = n;
+        if (nsW.inputEl) nsW.inputEl.value = n;
+    }
+    ui._prevNumSets = n;
+    const names = ["", "", ""];
+    for (const st of info.sets) names[st.index - 1] = st.name || "";
+    const snW = getWidget(node, "set_names");
+    if (snW && !String(snW.value || "").trim() && names.some(Boolean)) {
+        snW.value = names.slice(0, n).join(", ");
+        if (snW.inputEl) snW.inputEl.value = snW.value;
+    }
+    for (const st of info.sets) {
+        if (st.index < 1 || st.index > 3) continue;
+        ui.sets[st.index - 1] = st.frames.slice();
+        for (const f of st.frames) ui.pool.add(f);
+    }
+    for (const c of info.crops) {
+        if (c.set >= 1 && c.set <= 3 && ui.pool.has(c.frame)) {
+            ui.crops[cropKey(c.set - 1, c.frame)] = {
+                l: c.crop[0], t: c.crop[1], r: c.crop[2], b: c.crop[3],
+            };
+        }
+    }
+    syncCropsWidget(node);
+    onSelectionChanged(node);
+}
+
+/**
+ * Called after every load. The selection itself is never reset by changing video.
+ *  - first load after a workflow loads → restore the videos / sets saved in its widgets;
+ *  - a Character ZIP that isn't in the Videos tray yet → pre-load the sets stored in it.
+ */
+function applyInitialSelection(node, info, videoKey) {
+    const ui = node._vgsPreview;
+    let applied = false;
+    if (ui._restorePending) {
+        ui._restorePending = false;
+        const saved = ui._savedSelection;
+        ui._savedSelection = null;
+        if (saved && (saved.sets.some((st) => st.length) || saved.pool.length || Object.keys(saved.videos).length)) {
+            applied = restoreSelection(node, saved);
+        }
+    }
+    if (!applied && info.zip) {
+        const known = [...ui.videos.values()].some((v) => v.zip && v.zip.key === videoKey);
+        if (!known) applyZipInstructions(node, info);
+    }
+}
+
+/** Fetch images for pooled frames that have none (other videos, earlier grids, after a reload). */
+async function ensureFrameThumbs(node) {
+    const ui = node._vgsPreview;
+    if (!ui) return;
+    const missing = [...ui.pool].filter((f) => !frameSourceImg(ui, f));
+    if (!missing.length) return;
+    const curId = ui._zipMode ? null : findVideoIdByKey(ui, ui._loadedVideoKey);
+    for (const fid of missing) {
+        if (ui._removed || !ui.pool.has(fid)) continue;
+        if (curId != null && fidVideo(fid) === curId && ui.gridImgs[fidFrame(fid)]) {
+            storeFrameImage(ui, fid, { src: ui.gridImgs[fidFrame(fid)] });
+            continue;
+        }
+        try {
+            const im = await fetchFrameImage(node, fid, { maxSide: 256 });
+            if (im) storeFrameImage(ui, fid, { src: im });
+        } catch (_) {
+            /* leave blank */
+        }
+    }
+    if (!ui._removed) renderSetsTray(node);
+}
+
 async function loadGridFromServerFrames(node, query) {
     const ui = ensurePreviewUI(node);
     const myGen = ++ui.loadGen;
@@ -2700,6 +3590,9 @@ async function loadGridFromServerFrames(node, query) {
         const resp = await api.fetchApi(`/videogridsampler/info?${qs}`);
         info = await resp.json();
         if (!info.ok) {
+            if (!String(info.error || "").startsWith("file not found")) {
+                markBadVideo(node); // exists but cannot be opened at all
+            }
             ui.status.textContent =
                 `Preview failed: ${info.error || "info error"}` +
                 (getOverride(node)
@@ -2714,21 +3607,37 @@ async function loadGridFromServerFrames(node, query) {
     }
     if (myGen !== ui.loadGen) return;
 
+    const isZip = !!info.zip;
+    const zipChanged = ui._zipMode !== isZip;
+    ui._zipMode = isZip;
+    if (zipChanged) onVideoChanged(node);
     const totalFrames = Math.max(1, info.total_frames || 1);
     const fps = info.fps || 24;
     const durationSec = totalFrames / fps;
-    const sampleCount = computeSampleCount(gridSize, durationSec, threshold);
+    // Character ZIP: the grid IS the frames inside the ZIP (nothing else can be added)
+    const sampleCount = isZip
+        ? info.frames.length
+        : computeSampleCount(gridSize, durationSec, threshold);
     ui._fallbackNote = info.fallback
         ? "  ·  from ComfyUI/input (not under video_path_override)"
         : "";
     const videoKey = "q:" + (query.path || query.filename || "");
-    rebuildGrid(node, gridSize, sampleCount, {
-        keepSelection: ui._loadedVideoKey === videoKey,
-    });
+    // Changing video never resets the sets: frames from several videos can be combined
+    rebuildGrid(
+        node,
+        isZip
+            ? Math.max(1, Math.min(gridSize, Math.ceil(Math.sqrt(sampleCount))))
+            : gridSize,
+        sampleCount,
+        { keepSelection: true }
+    );
     ui._loadedVideoKey = videoKey;
+    ui._zipInfo = isZip ? info : null;
     ui.fps = fps;
     ui.totalFrames = totalFrames;
     if (myGen !== ui.loadGen) return;
+    applyInitialSelection(node, info, videoKey);
+    updateAllCellStyles(node);
 
     setVideoStats(node, {
         width: info.width,
@@ -2736,10 +3645,13 @@ async function loadGridFromServerFrames(node, query) {
         fps: info.fps,
         totalFrames,
     });
-    const indices = computeEvenIndices(totalFrames, sampleCount);
+    const indices = isZip ? info.frames.slice() : computeEvenIndices(totalFrames, sampleCount);
     ui.frameIndices = indices;
     updateAllCellStyles(node);
+    // Spare cells (grid larger than the frame count) carry no label
+    for (let i = indices.length; i < ui.cells.length; i++) ui.cells[i].label.textContent = "";
     ui.status.textContent = `Drawing ${indices.length} frames…`;
+    let framesOk = 0;
 
     for (let i = 0; i < indices.length; i++) {
         if (myGen !== ui.loadGen) return;
@@ -2770,8 +3682,13 @@ async function loadGridFromServerFrames(node, query) {
             ctx.fillStyle = "#000";
             ctx.fillRect(0, 0, size, size);
             ctx.drawImage(img, (size - dw) / 2, (size - dh) / 2, dw, dh);
-            cell.label.textContent = String(frameIdx);
-            if (!ui.frameStore[frameIdx]?.src) storeFrameImage(ui, frameIdx, { src: img });
+            cell.label.textContent = isZip
+                ? `${fidVideo(frameIdx)}·${fidFrame(frameIdx)}`
+                : String(frameIdx);
+            ui.gridImgs[frameIdx] = img;
+            const known = cellFid(node, i, false); // already in the sets? keep its image
+            if (known != null && !ui.frameStore[known]?.src) storeFrameImage(ui, known, { src: img });
+            framesOk++;
         } catch (err) {
             console.warn("[VideoGridSampler] frame fetch failed", frameIdx, err);
         }
@@ -2779,8 +3696,19 @@ async function loadGridFromServerFrames(node, query) {
     if (myGen !== ui.loadGen) return;
     renderSetsTray(node);
     recordCurrentVideo(node);
-    ui.status.textContent =
-        `${indices.length} frames  •  click to select` + (ui._fallbackNote || "");
+    if (!isZip && indices.length && framesOk === 0) {
+        // Attempted, and no video frames show: keep it out of Random Mode / Playback picks
+        markBadVideo(node);
+        ui.status.textContent =
+            "No frames could be read from this video — excluded from Random picks";
+        node.setDirtyCanvas(true, true);
+        return;
+    }
+    ui.status.textContent = isZip
+        ? `Character ZIP  ·  ${indices.length} frames  ·  sets pre-loaded; reorder, crop or include/exclude` +
+          (info.video ? `  ·  from ${info.video}` : "")
+        : `${indices.length} frames  •  click to select` + (ui._fallbackNote || "");
+    ensureFrameThumbs(node); // pooled frames that are not cells of this grid
     node.setDirtyCanvas(true, true);
 }
 
@@ -2833,10 +3761,9 @@ async function loadGridFromCurrentVideo(node) {
     const totalFrames = Math.max(1, Math.round(duration * fps));
     const sampleCount = computeSampleCount(gridSize, duration, threshold);
     const videoKey = "b:" + (ui._blobUrl || video.src);
-    rebuildGrid(node, gridSize, sampleCount, {
-        keepSelection: ui._loadedVideoKey === videoKey,
-    });
+    rebuildGrid(node, gridSize, sampleCount, { keepSelection: true });
     ui._loadedVideoKey = videoKey;
+    ui._zipMode = false;
     ui.fps = fps;
     ui.totalFrames = totalFrames;
     if (myGen !== ui.loadGen) return;
@@ -2878,13 +3805,9 @@ async function loadGridFromCurrentVideo(node) {
             ctx.fillRect(0, 0, size, size);
             ctx.drawImage(video, (size - dw) / 2, (size - dh) / 2, dw, dh);
             cell.label.textContent = String(frameIdx);
-            if (!ui.frameStore[frameIdx]?.src) {
-                try {
-                    storeFrameImage(ui, frameIdx, {
-                        src: snapshotToCanvas(video, vw, vh),
-                    });
-                } catch (_) {}
-            }
+            try {
+                ui.gridImgs[frameIdx] = snapshotToCanvas(video, vw, vh);
+            } catch (_) {}
         } catch (err) {
             console.warn("[VideoGridSampler] seek failed", frameIdx, err);
         }
@@ -2953,25 +3876,35 @@ async function refreshPreview(node) {
  * back on its own widget. This only restores saved data once, at load time; it is
  * never triggered by UI actions (video_path_override stays typing-only).
  */
-const WIDGET_LAYOUT_CURRENT = [
-    "video", "num_sets", "recursive_search", "grid_size", "grid_threshold",
-    "selected_indices", "crop_mode", "crops", "minimum_megapixels", "video_path_override",
+/** Every widget order this node has shipped with, oldest first (by saved-value count). */
+const WIDGET_LAYOUTS = [
+    // v1: original
+    ["video", "num_sets", "recursive_search", "grid_size", "grid_threshold",
+     "selected_indices", "crops", "video_path_override"],
+    // + crop_mode above crops
+    ["video", "num_sets", "recursive_search", "grid_size", "grid_threshold",
+     "selected_indices", "crop_mode", "crops", "video_path_override"],
+    // + minimum_megapixels below crops
+    ["video", "num_sets", "recursive_search", "grid_size", "grid_threshold",
+     "selected_indices", "crop_mode", "crops", "minimum_megapixels", "video_path_override"],
+    // + set_names between recursive_search and grid_size (current)
+    ["video", "num_sets", "recursive_search", "set_names", "grid_size", "grid_threshold",
+     "selected_indices", "crop_mode", "crops", "minimum_megapixels", "video_path_override"],
 ];
-const WIDGET_DEFAULTS = { crop_mode: "zoom", minimum_megapixels: 0.0 };
+const WIDGET_LAYOUT_CURRENT = WIDGET_LAYOUTS[WIDGET_LAYOUTS.length - 1];
+const WIDGET_DEFAULTS = {
+    set_names: "",
+    crop_mode: "full",
+    minimum_megapixels: 0.0,
+};
 
 function migrateSavedWidgets(node, info) {
     let vals = info?.widgets_values;
     if (!Array.isArray(vals)) return;
     vals = vals.slice();
     while (vals.length && (vals[vals.length - 1] === null || vals[vals.length - 1] === undefined)) vals.pop();
-    let layout = null;
-    if (vals.length === WIDGET_LAYOUT_CURRENT.length - 1) {
-        // had crop_mode, predates minimum_megapixels
-        layout = WIDGET_LAYOUT_CURRENT.filter((n) => n !== "minimum_megapixels");
-    } else if (vals.length === WIDGET_LAYOUT_CURRENT.length - 2) {
-        // predates crop_mode and minimum_megapixels
-        layout = WIDGET_LAYOUT_CURRENT.filter((n) => n !== "crop_mode" && n !== "minimum_megapixels");
-    }
+    if (vals.length === WIDGET_LAYOUT_CURRENT.length) return;
+    const layout = WIDGET_LAYOUTS.find((l) => l.length === vals.length);
     if (!layout) return;
     for (const name of WIDGET_LAYOUT_CURRENT) {
         const w = getWidget(node, name);
@@ -3007,14 +3940,9 @@ function setupNode(node) {
         const ui = node._vgsPreview;
         if (!ui) return;
         const n = getNumSets(node);
-        const prev = ui._prevNumSets ?? n;
         for (let s = n; s < 3; s++) ui.sets[s] = [];
-        // Every pooled frame must exist in every set: newly activated sets get
-        // all of them (included). Existing sets are left alone so frames you
-        // excluded stay excluded.
-        for (let s = prev; s < n; s++) {
-            ui.sets[s] = Array.from(ui.pool).sort((a, b) => a - b);
-        }
+        // Every pooled frame exists in every set. A newly activated set starts with
+        // all of them EXCLUDED (like newly added frames); existing sets are untouched.
         ui._prevNumSets = n;
         onSelectionChanged(node);
         node.setDirtyCanvas(true, true);
@@ -3034,6 +3962,12 @@ function setupNode(node) {
             ui.help.textContent = cropHelpText(node);
             refreshCropEditor(node);
         }
+    });
+    wrapCb(getWidget(node, "set_names"), () => {
+        const ui = node._vgsPreview;
+        if (!ui) return;
+        renderSetsTray(node);
+        if (ui.viewMode === "crop") refreshCropEditor(node);
     });
     wrapCb(getWidget(node, "minimum_megapixels"), () => {
         const ui = node._vgsPreview;
@@ -3069,9 +4003,7 @@ function setupNode(node) {
         const files = e?.dataTransfer?.files;
         if (!files?.length) return prevDrop?.apply(this, arguments) ?? false;
         const file = files[0];
-        const okType =
-            file.type.startsWith("video/") ||
-            /\.(mp4|webm|mov|mkv|avi|m4v|gif)$/i.test(file.name);
+        const okType = file.type.startsWith("video/") || VIDEO_FILE_RE.test(file.name);
         if (!okType) return prevDrop?.apply(this, arguments) ?? false;
         await handleUploadedFile(this, file);
         return true;
@@ -3168,6 +4100,12 @@ app.registerExtension({
             const r = onConfigure?.apply(this, arguments);
             migrateSavedWidgets(this, info);
             restoreSearchText(this);
+            // First successful load after a workflow loads restores its saved sets
+            if (this._vgsPreview) {
+                // Snapshot NOW, before anything can rewrite the widgets
+                this._vgsPreview._restorePending = true;
+                this._vgsPreview._savedSelection = parseSelectionWidget(this);
+            }
             setTimeout(() => {
                 if (!this._vgsSetup) setupNode(this);
                 else refreshPreview(this);
